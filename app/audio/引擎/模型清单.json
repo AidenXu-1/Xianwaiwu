@@ -35,5 +35,41 @@
     "sha256": "1d3b58b473025183d0d3c91e7a444cb5f1418d9f34e8f46b8d2fb10d2cc8ab34",
     "bytes": 1903,
     "url": "https://huggingface.co/becruily/bs-roformer-karaoke/resolve/0d66103c6b79c0dd0e9efd38ca70db7042f6f695/config_karaoke_frazer_becruily.yaml"
+  },
+  "bs-vocals-viperx": {
+    "filename": "model_bs_roformer_ep_317_sdr_12.9755.ckpt",
+    "bytes": 639331213,
+    "sha256": "5b84f37e8d444c8cb30c79d77f613a41c05868ff9c9ac6c7049c00aefae115aa",
+    "url": "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/model_bs_roformer_ep_317_sdr_12.9755.ckpt"
+  },
+  "bs-vocals-viperx-config": {
+    "filename": "model_bs_roformer_ep_317_sdr_12.9755.yaml",
+    "bytes": 1881,
+    "sha256": "42e5635ceab7287b83d9591c9880966f0b61cff26a0a40a29d236bacb32e5f2c",
+    "url": "https://raw.githubusercontent.com/ZFTurbo/Music-Source-Separation-Training/7782c264f1b8bd038835883ea6f3d0b20ae52c2c/configs/viperx/model_bs_roformer_ep_317_sdr_12.9755.yaml"
+  },
+  "bs-karaoke-gabox-is": {
+    "filename": "bs_karaoke_gabox_IS.ckpt",
+    "bytes": 204483448,
+    "sha256": "db8357825398d4231031ad1ab4aa12a94bcaad8d67e8ce5e4b3c5b48fdee1d4f",
+    "url": "https://huggingface.co/GaboxR67/MelBandRoformers/resolve/7860d31d8cc1c73b46c1cbdc2b497210c97478ae/bsroformers/bs_karaoke_gabox_IS.ckpt"
+  },
+  "bs-karaoke-gabox-config": {
+    "filename": "karaoke_bs_roformer.yaml",
+    "bytes": 1999,
+    "sha256": "ee6ce776404db78dc115179a9f5ca67c06dd379fbd2611890f3637a3caa14b7c",
+    "url": "https://huggingface.co/GaboxR67/MelBandRoformers/resolve/7860d31d8cc1c73b46c1cbdc2b497210c97478ae/bsroformers/karaoke_bs_roformer.yaml"
+  },
+  "bs-six-sw": {
+    "filename": "BS-Rofo-SW-Fixed.ckpt",
+    "bytes": 699412152,
+    "sha256": "24e7d35ee9c64415673d3fd33e06a67cac2c103c5df6267ba1576459c775916e",
+    "url": "https://huggingface.co/enerjazzer/BS-ROFO-SW-Fixed/resolve/a443a2985534b3bc815ef54a5d446c6a0390f974/BS-Rofo-SW-Fixed.ckpt"
+  },
+  "bs-six-sw-config": {
+    "filename": "BS-Rofo-SW-Fixed.yaml",
+    "bytes": 4613,
+    "sha256": "f9fada9f94e5ba2d2e4600196299459294bc5f532b314c209cc156ac63e4329b",
+    "url": "https://huggingface.co/enerjazzer/BS-ROFO-SW-Fixed/resolve/a443a2985534b3bc815ef54a5d446c6a0390f974/BS-Rofo-SW-Fixed.yaml"
   }
 }

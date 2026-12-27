@@ -465,7 +465,7 @@ private struct XWAudioPanel: View {
                 } else {
                     GeometryReader { geometry in
                         let count = workspace.manifest?.tracks.count ?? 0
-                        let minimumRowHeight: CGFloat = count >= 6 ? 42 : count == 3 ? 64 : 82
+                        let minimumRowHeight: CGFloat = count >= 6 ? 38 : count == 3 ? 64 : 82
                         ScrollView(.vertical) {
                             VStack(spacing: 0) {
                                 if result, let manifest = workspace.manifest {
@@ -521,7 +521,8 @@ private struct XWAudioPanel: View {
             if showNote {
                 HStack(spacing: 5) {
                     Circle().fill(result && player.audibleTracks.isEmpty ? XWTheme.dim : XWTheme.green).frame(width: 5, height: 5)
-                    Text(listenNote).font(.system(size: 10)).foregroundStyle(XWTheme.dim).lineLimit(1)
+                    Text(listenNote)
+                        .font(.system(size: 10)).foregroundStyle(XWTheme.dim).lineLimit(1)
                 }.fixedSize()
             }
             Spacer(minLength: 3)
@@ -530,6 +531,13 @@ private struct XWAudioPanel: View {
                     .buttonStyle(XWButtonStyle(kind: state.progressVisible ? .selected : .secondary, compact: true))
             }
             if result {
+                if workspace.offersGuitarRecovery && !workspace.busy {
+                    Button("找回吉他", action: workspace.recoverGuitar)
+                        .buttonStyle(XWButtonStyle(kind: .secondary, compact: true))
+                        .disabled(!workspace.readyToRun)
+                        .help("按这版的范围复查原曲与「其他」，找到能单独补回的吉他就另存一版。")
+                        .accessibilityIdentifier("xw.result.recoverGuitar")
+                }
                 if (workspace.manifest?.tracks.count ?? 0) <= 3, let target = quickTarget {
                     Button(target == "instrumental" ? "只听伴奏" : "只听主唱") {
                         if player.solo == [target] { workspace.clearSolo() }
@@ -557,9 +565,10 @@ private struct XWAudioPanel: View {
 
     private var listenNote: String {
         if workspace.rangeEditing { return "选段试听" }
-        if !result { return "正在听原曲" }
-        if player.audibleTracks.isEmpty { return "全部静音" }
-        return player.solo.isEmpty ? "\(player.audibleTracks.count) 条音轨已开启" : "独奏 \(player.solo.count) 轨"
+        guard result, let manifest = workspace.manifest else { return "正在听原曲" }
+        let prefix = manifest.enhanced ? "\(manifest.qualityLabel) · " : ""
+        if player.audibleTracks.isEmpty { return prefix + "全部静音" }
+        return prefix + (player.solo.isEmpty ? "\(player.audibleTracks.count) 条音轨已开启" : "独奏 \(player.solo.count) 轨")
     }
 
     private var originalRow: some View {
@@ -655,7 +664,14 @@ private struct XWResultsMenu: View {
                             HStack(spacing: 9) {
                                 Image(systemName: XWMode.resolve(version.manifest.mode).symbol).foregroundStyle(XWTheme.accent).frame(width: 20)
                                 VStack(alignment: .leading, spacing: 5) {
-                                    Text(XWMode.resolve(version.manifest.mode).title).font(.system(size: 12, weight: .semibold))
+                                    HStack(spacing: 6) {
+                                        Text(XWMode.resolve(version.manifest.mode).title).font(.system(size: 12, weight: .semibold))
+                                        if SeparationModeIdentity.supportsEnhanced(version.manifest.mode) {
+                                            Text(version.manifest.qualityLabel)
+                                                .font(.system(size: 10, weight: .medium))
+                                                .foregroundStyle(version.manifest.enhanced ? XWTheme.accent : XWTheme.dim)
+                                        }
+                                    }
                                     Text("\(xwRange(version.manifest.start...version.manifest.end, duration: workspace.currentProject?.source.duration)) · \(version.createdAt.formatted(.dateTime.month().day().hour().minute()))")
                                         .font(.system(size: 10)).foregroundStyle(XWTheme.dim).lineLimit(1)
                                 }.frame(maxWidth: .infinity, alignment: .leading)
@@ -667,12 +683,22 @@ private struct XWResultsMenu: View {
             }.frame(maxHeight: 300)
             if workspace.sourceIssue == nil {
                 Divider()
-                Button("按当前范围重新分离一份") { close(); workspace.start(force: true) }
+                Button(repeatLabel) {
+                    close(); workspace.start(force: true)
+                }
                     .buttonStyle(XWButtonStyle(kind: .quiet, compact: true)).padding(8)
                     .disabled(!workspace.readyToRun)
             }
         }
         .frame(width: 334).foregroundStyle(XWTheme.text).background(XWTheme.panel)
+    }
+
+    private var repeatLabel: String {
+        switch workspace.repeatQuality {
+        case "guitar": return "按当前范围重新分离一份 · 补回吉他"
+        case "enhanced": return "按当前范围重新分离一份 · 精细"
+        default: return "按当前范围重新分离一份"
+        }
     }
 }
 

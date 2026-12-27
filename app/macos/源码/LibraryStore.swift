@@ -53,6 +53,8 @@ struct ResultRecord: Codable, Equatable, Identifiable {
     var tracks: [ResultTrackRecord]
     var elapsed: Double
     var device: String?
+    // Versions created before quality selection are the original standard pass.
+    var quality: String?
     var backend: String?
     var engineGainDB: Double?
     var createdAt: Date
@@ -61,13 +63,14 @@ struct ResultRecord: Codable, Equatable, Identifiable {
     var relativePath: String { "Results/\(id.uuidString)" }
 
     init(id: UUID = UUID(), mode: String, range: AudioRange, tracks: [ResultTrackRecord],
-         elapsed: Double = 0, device: String? = nil, backend: String? = nil, engineGainDB: Double? = nil) {
+         elapsed: Double = 0, device: String? = nil, quality: String? = nil, backend: String? = nil, engineGainDB: Double? = nil) {
         self.id = id
         self.mode = mode
         self.range = range
         self.tracks = tracks
         self.elapsed = elapsed
         self.device = device
+        self.quality = quality
         self.backend = backend
         self.engineGainDB = engineGainDB
         self.createdAt = Date()
@@ -77,6 +80,8 @@ struct ResultRecord: Codable, Equatable, Identifiable {
 }
 
 enum SeparationModeIdentity {
+    static func supportsEnhanced(_ mode: String) -> Bool { mode == "pair" || mode == "lead3" || mode == "music6" }
+
     static func board(_ mode: String) -> String {
         ["leadback", "lead", "backing"].contains(mode) ? "lead3" : mode
     }
@@ -499,14 +504,15 @@ final class LibraryStore: ObservableObject {
             var state = states[key] ?? ModeWorkspaceState(sourceListening: ListeningRecord(absoluteTime: record.range.start, enabled: ["original"]))
             state.selectedResultID = record.id
             state.listeningToResult = true
-            state.range = record.range
+            // Guitar recovery follows the selected version, even if another range is queued on the source tab.
+            if record.quality != "guitar" || state.range == nil { state.range = record.range }
             states[key] = state
             current.projects[index].modeStates = states
             if activate {
                 current.projects[index].currentResultID = record.id
                 current.projects[index].listeningToResult = true
                 current.projects[index].mode = record.mode
-                current.projects[index].range = record.range
+                current.projects[index].range = state.range ?? record.range
             }
             current.projects[index].updatedAt = Date()
             current.projects[index].revision += 1
@@ -545,7 +551,7 @@ final class LibraryStore: ObservableObject {
         try withLock {
             let current = try readDocument()
             guard let project = current.projects.first(where: { $0.id == projectID }),
-                  peaks.count <= 100000, peaks.allSatisfy({ $0.isFinite && $0 >= 0 && $0 <= 1 }) else { throw LibraryFailure("波形缓存无效或项目已被删除。") }
+                  !peaks.isEmpty, peaks.count <= 100000, peaks.allSatisfy({ $0.isFinite && $0 >= 0 && $0 <= 1 }) else { throw LibraryFailure("波形缓存无效或项目已被删除。") }
             if let resultID {
                 guard project.results.contains(where: { $0.id == resultID && $0.tracks.contains(where: { $0.id == trackID }) }) else { throw LibraryFailure("波形对应的分轨已不存在。") }
             }
@@ -559,7 +565,7 @@ final class LibraryStore: ObservableObject {
               let url = try? waveformURL(projectID: projectID, resultID: resultID, trackID: trackID),
               let data = try? Data(contentsOf: url), let wave = try? decoder().decode(WaveformRecord.self, from: data),
               wave.schemaVersion == 1, wave.sourceSHA256 == project.source.sha256,
-              wave.peaks.count <= 100000, wave.peaks.allSatisfy({ $0.isFinite && (0...1).contains($0) }) else { return nil }
+              !wave.peaks.isEmpty, wave.peaks.count <= 100000, wave.peaks.allSatisfy({ $0.isFinite && (0...1).contains($0) }) else { return nil }
         return wave.peaks
     }
 
@@ -713,6 +719,12 @@ final class LibraryStore: ObservableObject {
 
     private func validateResult(_ result: ResultRecord, source: SourceRecord, directory: URL) throws {
         try validateRange(result.range, duration: source.duration)
+        if result.quality == "enhanced", !SeparationModeIdentity.supportsEnhanced(result.mode) {
+            throw LibraryFailure("该分离方式不支持精细分离。")
+        }
+        if result.quality == "guitar", result.mode != "music6" {
+            throw LibraryFailure("只有音乐六轨支持找回吉他。")
+        }
         let expected = ["pair": ["vocals", "instrumental"], "leadback": ["lead", "backing"],
                         "lead3": ["lead", "harmony", "instrumental"],
                         "music6": ["vocals", "drums", "bass", "guitar", "piano", "other"]]

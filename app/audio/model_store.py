@@ -44,7 +44,7 @@ def ensure_files(records, directory, notify):
         context = ssl.create_default_context(cafile=certifi.where())
         temporary = None
         try:
-            request = urllib.request.Request(item["url"], headers={"User-Agent": "Xianwaiwu-models/1.3.8"})
+            request = urllib.request.Request(item["url"], headers={"User-Agent": "Xianwaiwu-models"})
             with urllib.request.urlopen(request, context=context, timeout=20) as remote:
                 if urllib.parse.urlsplit(remote.geturl()).scheme != "https":
                     raise ValueError("模型来源未使用安全连接，下载已停止。")

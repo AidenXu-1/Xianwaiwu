@@ -130,7 +130,7 @@ def main():
     run(["/usr/bin/codesign", "--verify", "--deep", "--strict", "--verbose=2", app])
     image_root = stage
     (image_root / "Applications").symlink_to("/Applications")
-    (image_root / "安装说明.txt").write_text("将弦外屋拖到 Applications 后打开。\n这是商店外自用版本，未作 Apple 公证。若首次打开受阻，在系统设置的隐私与安全性中选择仍要打开。\n首次使用分离或乐谱时自动下载所需模型，后续可离线使用；无需安装 Python、Homebrew 或配置 API。\n兼容 Apple 芯片，macOS " + minimum_text + " 或更新版本。\n模型和项目保存在用户资料目录，更新 App 保留既有数据。\n")
+    (image_root / "安装说明.txt").write_text("将弦外屋拖到 Applications 后打开。\n这是商店外版本，未作 Apple 公证。若首次打开受阻，在系统设置的隐私与安全性中选择仍要打开。\n首次使用分离或乐谱时自动下载所需模型，后续可离线使用；无需安装 Python、Homebrew 或配置 API。\n兼容 Apple 芯片，macOS " + minimum_text + " 或更新版本。\n模型和项目保存在用户资料目录，更新 App 保留既有数据。\n")
     version = info["CFBundleShortVersionString"]
     dmg = output / ("Xianwaiwu-" + version + "-arm64.dmg")
     if dmg.exists(): raise ValueError("Release image already exists; preserve it before rebuilding")

@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -183,6 +184,74 @@ def peak_db(paths):
         raise JobError("invalid_audio", "无法检查音频内容，请重新选择音频或重新分离")
     return max(float(value) for value in peaks)
 
+def invalid_track():
+    return JobError("invalid_result", "分离音轨长度或格式不一致，请重新分离")
+
+def pcm24_peak(stream, expected_frames):
+    """Only handle the engine's FFmpeg WAVEFORMATEXTENSIBLE PCM layout."""
+    header = stream.read(60)
+    if len(header) != 60 or header[:4] != b"RIFF" or header[8:16] != b"WAVEfmt ":
+        return None
+    fmt_size, tag, channels, rate, byte_rate, stride, bits, extra, valid, mask, subtype = \
+        struct.unpack("<IHHIIHHHHI16s", header[16:])
+    if fmt_size != 40 or tag != 0xfffe or subtype != bytes.fromhex("0100000000001000800000aa00389b71"):
+        return None
+    if valid > bits:
+        raise invalid_track()
+    if (bits, valid, extra, mask) != (24, 24, 22, 3):
+        return None
+    size = os.fstat(stream.fileno()).st_size
+    if ((channels, rate, stride, byte_rate) != (2, 44100, 6, 44100 * 6)
+            or int.from_bytes(header[4:8], "little") + 8 != size):
+        raise invalid_track()
+    chunk = stream.read(8)
+    if chunk[:4] == b"LIST":
+        length = int.from_bytes(chunk[4:], "little")
+        stream.seek(length + (length & 1), os.SEEK_CUR)
+        chunk = stream.read(8)
+    if len(chunk) != 8:
+        raise invalid_track()
+    if chunk[:4] != b"data":
+        return None
+    length = int.from_bytes(chunk[4:], "little")
+    if not length or length % 6 or length // 6 != expected_frames or stream.tell() + length > size:
+        raise invalid_track()
+    if stream.tell() + length != size:  # Extra chunks after audio need the general reader.
+        return None
+
+    try:
+        import soundfile as sf
+    except (ImportError, OSError):
+        return None
+    stream.seek(0)
+    peak = frames = 0
+    try:
+        with sf.SoundFile(stream) as audio:
+            if (audio.subtype, audio.channels, audio.samplerate, audio.frames) != ("PCM_24", 2, 44100, expected_frames):
+                raise invalid_track()
+            for block in audio.blocks(blocksize=65536, dtype="int32"):
+                checked()
+                frames += len(block)
+                peak = max(peak, -int(block.min()), int(block.max()))
+    except sf.SoundFileError as exc:
+        raise invalid_track() from exc
+    if frames != expected_frames:
+        raise invalid_track()
+    # Both libsndfile and FFmpeg astats left-align PCM24 in signed 32-bit samples.
+    return round(20 * math.log10(peak / (2**31 - 1)), 6) if peak else -math.inf
+
+def check_track(track, expected_frames):
+    checked()
+    with track.open("rb") as stream:
+        peak = pcm24_peak(stream, expected_frames)
+    if peak is not None:
+        return peak
+    info = probe(track)["streams"][0]
+    if (info.get("sample_rate") != "44100" or info.get("channels") != 2
+            or info.get("duration_ts") != expected_frames):
+        raise invalid_track()
+    return peak_db([track])
+
 def separate(a):
     if not (math.isfinite(a.start) and math.isfinite(a.end) and 0 <= a.start < a.end
             and a.end - a.start >= .20 - .000001):
@@ -242,7 +311,7 @@ def separate(a):
         if segment.stat().st_size < 1000:
             raise ValueError("这个范围没有读到足够的音频")
         emit("status", phase="加载模型并分离声音")
-        execute([str(RUNNER), "--input", str(segment), "--output-dir", str(engine),
+        execute([str(RUNNER), "--input", str(segment), "--prepared-wav", "--output-dir", str(engine),
                  "--mode", a.mode, "--device", a.device, "--quality", a.quality], relay)
         checked()
         emit("status", phase="检查轨道和声音峰值")
@@ -252,11 +321,7 @@ def separate(a):
             track = engine / (name + ".wav")
             if not track.is_file() or track.stat().st_size < 1000:
                 raise ValueError(f"引擎没有交回「{TRACKS[name]}」音轨")
-            track_info = probe(track)["streams"][0]
-            if (track_info.get("sample_rate") != "44100" or track_info.get("channels") != 2
-                    or track_info.get("duration_ts") != engine_info.get("frames")):
-                raise JobError("invalid_result", "分离音轨长度或格式不一致，请重新分离")
-            peak = peak_db([track])
+            peak = check_track(track, engine_info.get("frames"))
             metadata.append({"id": name, "label": TRACKS[name], "filename": track.name,
                              "peakDB": peak if math.isfinite(peak) else None})
         manifest = {
@@ -368,7 +433,7 @@ def main():
     s.add_argument("--end", type=float, required=True)
     s.add_argument("--mode", choices=MODES, required=True)
     s.add_argument("--device", choices=["auto", "cpu", "metal"], default="auto")
-    s.add_argument("--quality", choices=["standard", "precise"], default="standard")
+    s.add_argument("--quality", choices=["standard", "precise", "enhanced", "guitar"], default="standard")
     s.add_argument("--source-sha256", default=None)
     e = commands.add_parser("export")
     e.add_argument("source", type=Path)

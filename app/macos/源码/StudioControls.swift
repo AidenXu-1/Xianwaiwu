@@ -235,6 +235,18 @@ struct XWPlayerBar: View {
                         .buttonStyle(XWButtonStyle()).disabled(workspace.cancelling || workspace.scoreTask.cancelling)
                 }
                 if !workspace.showingScore {
+                    if workspace.supportsEnhanced && !workspace.listeningToResult && !workspace.busy {
+                        Toggle("精细分离", isOn: $workspace.enhancedSeparation)
+                            .toggleStyle(.checkbox).controlSize(.small)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(workspace.enhancedSeparation ? XWTheme.accent : XWTheme.muted)
+                            .fixedSize()
+                            .disabled(workspace.rangeEditing || !workspace.readyToRun)
+                            .help(workspace.mode == "music6"
+                                ? "精细分离更花时间。如果吉他落在「其他」，可在结果里点「找回吉他」。也可以取消勾选分一份快速版对比。"
+                                : "精细分离会多花一些时间。关闭后使用快速分离，已有结果会保留。")
+                            .accessibilityIdentifier("xw.player.enhanced")
+                    }
                     Button {
                         if workspace.canExportCurrentSelection { openExport() }
                         else { workspace.start() }
@@ -259,7 +271,7 @@ struct XWPlayerBar: View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 7) {
                 Circle().fill(workspace.error != nil ? XWTheme.danger : workspace.canExportCurrentSelection ? XWTheme.green : XWTheme.dim).frame(width: 6, height: 6)
-                Text(statusTitle).font(.system(size: 11, weight: .medium)).lineLimit(1)
+                Text(statusTitle).font(.system(size: 11, weight: .medium)).lineLimit(workspace.guitarNotice == nil ? 1 : 2)
             }
             HStack(spacing: 6) {
                 if workspace.scoreTask.running {
@@ -290,10 +302,15 @@ struct XWPlayerBar: View {
         }
         if workspace.busy { return workspace.status }
         if workspace.rangeEditing { return "正在选择处理范围" }
+        if workspace.listeningToResult, let notice = workspace.guitarNotice { return notice }
         if workspace.lastExport != nil && workspace.canExportCurrentSelection { return "所选音轨已保存" }
         if workspace.status.contains("取消") { return workspace.status }
-        if workspace.canExportCurrentSelection { return "分离完成，挑想保存的音轨" }
+        if workspace.canExportCurrentSelection {
+            if workspace.manifest?.recoveredGuitar == true { return "已补回吉他，原版在「已有结果」里" }
+            return workspace.manifest?.enhanced == true ? "精细分离完成，挑想保存的音轨" : "分离完成，挑想保存的音轨"
+        }
         if workspace.error != nil { return "这次没有完成，可以重试" }
+        if workspace.requestedQuality == "enhanced" { return "精细分离需要多一些时间" }
         return "项目已创建，可以先听原曲"
     }
 

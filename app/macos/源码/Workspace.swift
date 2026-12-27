@@ -1,3 +1,4 @@
+import Accelerate
 import AppKit
 import AVFoundation
 import Combine
@@ -10,6 +11,9 @@ struct Manifest: Codable {
     let start, end, elapsed: Double
     let device: String?
     let quality: String?
+    var recoveredGuitar: Bool { mode == "music6" && quality == "guitar" }
+    var enhanced: Bool { quality == "enhanced" || recoveredGuitar }
+    var qualityLabel: String { recoveredGuitar ? "补回吉他" : enhanced ? "精细" : "快速" }
     let backend: String?
     let engineGainDB: Double?
     let tracks: [Row]
@@ -90,6 +94,20 @@ final class Workspace: ObservableObject {
     @Published var sourceIssue: String?
     @Published var sourceChecking = false
     @Published var mode = "pair"
+    @Published var enhancedSeparation = false
+    var supportsEnhanced: Bool { SeparationModeIdentity.supportsEnhanced(mode) }
+    var requestedQuality: String { supportsEnhanced && enhancedSeparation ? "enhanced" : "standard" }
+    var offersGuitarRecovery: Bool {
+        listeningToResult && mode == "music6" && manifest?.quality == "enhanced" && canExportCurrentSelection
+    }
+    // On the results tab, repeating a job uses the visible version's quality.
+    var repeatQuality: String {
+        if listeningToResult, let manifest {
+            if manifest.recoveredGuitar { return "guitar" }
+            return supportsEnhanced && manifest.enhanced ? "enhanced" : "standard"
+        }
+        return requestedQuality
+    }
     @Published var range: ClosedRange<Double> = 0...0
     @Published var wave: [Float] = []
     @Published var trackWaves: [String: [Float]] = [:]
@@ -104,6 +122,7 @@ final class Workspace: ObservableObject {
     @Published private(set) var importingLyrics = false
     private var lyricsImportToken = UUID()
     @Published var status = "等待导入一首歌"
+    @Published private(set) var guitarNotice: String?
     @Published var progress: Double?
     @Published var elapsed = 0.0
     @Published var error: String?
@@ -120,9 +139,12 @@ final class Workspace: ObservableObject {
     private var jobID: UUID?
     private var jobProjectID: UUID?
     private var jobRoot: URL?
+    // A leased, temporary slot, separate from published tracks. Only a committed pair can supply it.
+    private var pairCache: (projectID: UUID, range: ClosedRange<Double>, quality: String, folder: URL, ready: Bool)?
     private var jobDestination: URL?
     private var jobResultID: UUID?
     private var jobMode: String?
+    private var jobQuality = "standard"
     private var exportingIDs: Set<String> = []
     private var exportingFormat = "wav24"
     private var projectErrors: [String: String] = [:]
@@ -168,7 +190,10 @@ final class Workspace: ObservableObject {
     }
     var rangeValid: Bool { draftError == nil && draftRange.upperBound - draftRange.lowerBound >= 0.199999 }
     var matchingResult: SeparationVersion? {
-        versions.first { $0.manifest.mode == mode && abs($0.manifest.start-range.lowerBound)<0.0001 && abs($0.manifest.end-range.upperBound)<0.0001 }
+        versions.first {
+            $0.manifest.mode == mode && ($0.manifest.quality ?? "standard") == requestedQuality &&
+            abs($0.manifest.start-range.lowerBound)<0.0001 && abs($0.manifest.end-range.upperBound)<0.0001
+        }
     }
     var mainActionLabel: String {
         if scoreTask.running {
@@ -210,7 +235,7 @@ final class Workspace: ObservableObject {
         scoreObservation = scoreTask.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
         preferencesReady = true
     }
-    deinit { meter?.invalidate(); savingTimer?.invalidate(); pendingSave?.cancel() }
+    deinit { meter?.invalidate(); savingTimer?.invalidate(); pendingSave?.cancel(); discardPairCache() }
     func chooseLyrics() {
         guard currentProject != nil, !importingLyrics, !showingHome, NSApp.mainWindow?.attachedSheet == nil else { return }
         let panel = NSOpenPanel()
@@ -315,6 +340,7 @@ final class Workspace: ObservableObject {
     }
     func deleteProject(_ id: UUID) {
         guard !(busy && activeTaskProjectID == id) else { error = "这个项目正在处理，取消任务后可以移除。"; return }
+        if pairCache?.projectID == id { discardPairCache() }
         flushListeningWrites()
         do {
             if currentProject?.id == id {
@@ -342,6 +368,7 @@ final class Workspace: ObservableObject {
         lyricsImportToken = UUID(); importingLyrics = false
         cancelRangeIfNeeded(); saveListening()
         guard let project = library.projects.first(where: { $0.id == id }) else { return }
+        if pairCache?.projectID != id { discardPairCache() }
         suppressPlayerSave = true; preparedProjectID = nil; preparedBoard = nil; player.clear(); suppressPlayerSave = false
         currentProject = project; showingHome = false; source = nil; sourceIssue = "正在核对原音频…"; sourceChecking = true
         mode = SeparationModeIdentity.board(project.mode)
@@ -354,6 +381,7 @@ final class Workspace: ObservableObject {
            let info = try? Self.readSource(project.source.url) { source = info }
         else { sourceIssue = "原音频已移动或无法读取，请重新定位原音频" }
         restoreBoard(boardState(for: mode, project: project), resume: false)
+        enhancedSeparation = manifest?.enhanced == true
         status = busy ? (taskBelongsToCurrentBoard ? jobStatus : "其他板块或项目正在处理，可以先试听") : "已恢复项目，可以继续试听"
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self else { return }
@@ -392,7 +420,7 @@ final class Workspace: ObservableObject {
         }
     }
     private func version(_ result: ResultRecord, projectID: UUID) -> SeparationVersion {
-        let m = Manifest(title: currentProject?.title ?? "音频", mode: result.mode, start: result.range.start, end: result.range.end, elapsed: result.elapsed, device: result.device, quality: "standard", backend: result.backend, engineGainDB: result.engineGainDB, tracks: result.tracks.map { Manifest.Row(id: $0.id, label: $0.label, filename: $0.filename, peakDB: $0.peakDB) }, fallbacks: nil)
+        let m = Manifest(title: currentProject?.title ?? "音频", mode: result.mode, start: result.range.start, end: result.range.end, elapsed: result.elapsed, device: result.device, quality: result.quality ?? "standard", backend: result.backend, engineGainDB: result.engineGainDB, tracks: result.tracks.map { Manifest.Row(id: $0.id, label: $0.label, filename: $0.filename, peakDB: $0.peakDB) }, fallbacks: nil)
         return SeparationVersion(id: result.id, url: library.resultURL(projectID: projectID, resultID: result.id), manifest: m, createdAt: result.createdAt)
     }
     func selectMode(_ selected: String) {
@@ -545,9 +573,11 @@ final class Workspace: ObservableObject {
         let position = absoluteTime, resume = player.playing; saveListening()
         range = result.range.closedRange
         loadResult(result, position: position, resume: resume)
+        if supportsEnhanced && selectedResultID == id { enhancedSeparation = manifest?.enhanced == true }
         saveListening()
     }
     private func loadResult(_ record: ResultRecord, position: Double, resume: Bool) {
+        guitarNotice = nil
         guard let project = currentProject,
               SeparationModeIdentity.board(record.mode) == SeparationModeIdentity.board(mode) else { return }
         suppressPlayerSave = true; defer { suppressPlayerSave = false }
@@ -628,11 +658,38 @@ final class Workspace: ObservableObject {
         status = "已恢复整首原曲，下次分离使用整首"
         saveListening()
     }
+    private func discardPairCache() {
+        guard let cached = pairCache else { return }
+        pairCache = nil
+        try? library.discardTemporaryResult(cached.folder, projectID: cached.projectID)
+    }
+    private func pairFolder(for projectID: UUID, force: Bool) -> URL? {
+        if mode == "pair" {
+            discardPairCache()
+            guard let folder = try? library.temporaryResultURL(projectID: projectID) else { return nil }
+            pairCache = (projectID, range, jobQuality, folder, false)
+            return folder
+        }
+        guard mode == "lead3", !force, let cached = pairCache, cached.ready,
+              cached.projectID == projectID, cached.range == range, cached.quality == jobQuality else { return nil }
+        return cached.folder
+    }
     func start(force: Bool = false) {
-        guard readyToRun, let source, let project = currentProject else { return }
+        guard readyToRun else { return }
         if !force, let match = matchingResult { switchResult(match.id); return }
         // Historical two-track results stay readable; running them again uses the upgraded mode.
         if ["leadback", "lead", "backing"].contains(mode) { mode = "lead3" }
+        separate(quality: force ? repeatQuality : requestedQuality, selection: range, force: force)
+    }
+    func recoverGuitar() {
+        guard readyToRun, offersGuitarRecovery else { return }
+        // The source tab may already have a different selection for the next job.
+        separate(quality: "guitar", selection: timeBounds, force: true)
+    }
+    private func separate(quality: String, selection: ClosedRange<Double>, force: Bool) {
+        guard let source, let project = currentProject else { return }
+        guitarNotice = nil
+        jobQuality = quality
         saveListening(); error = nil; processing = true; cancelling = false; progress = nil; elapsed = 0
         status = "准备分离"; jobStatus = status; projectErrors[errorKey(project.id, mode)] = nil
         let id = UUID(); jobID = id; jobProjectID = project.id; jobResultID = nil; jobMode = mode
@@ -641,7 +698,8 @@ final class Workspace: ObservableObject {
             // The worker publishes its directory atomically and requires an absent destination.
             try FileManager.default.removeItem(at: root)
             jobRoot = root; let output = root; jobDestination = output
-            launch(["separate", source.url.path, output.path, "--start", String(range.lowerBound), "--end", String(range.upperBound), "--mode", mode, "--device", ProcessInfo.processInfo.environment["XIANWAIWU_DEVICE"] ?? "auto", "--quality", "standard", "--source-sha256", project.source.sha256], token: id)
+            let cache = pairFolder(for: project.id, force: force)
+            launch(["separate", source.url.path, output.path, "--start", String(selection.lowerBound), "--end", String(selection.upperBound), "--mode", mode, "--device", ProcessInfo.processInfo.environment["XIANWAIWU_DEVICE"] ?? "auto", "--quality", jobQuality, "--source-sha256", project.source.sha256], token: id, pairFolder: cache)
         } catch { processing = false; self.error = error.localizedDescription }
     }
     func chooseExportDirectory() {
@@ -661,6 +719,7 @@ final class Workspace: ObservableObject {
         let own = Project.data.resolvingSymlinksInPath().path
         let path = directory.resolvingSymlinksInPath().path
         guard path != own, !path.hasPrefix(own+"/") else { error = "请选择项目资料之外的保存位置"; return }
+        guitarNotice = nil
         saveListening(); error = nil; lastExport = nil; exporting = true; cancelling = false; elapsed = 0; progress = nil
         status = "准备导出"; let id = UUID(); jobID = id; jobProjectID = project.id; jobResultID = rid
         jobMode = result.mode
@@ -673,7 +732,7 @@ final class Workspace: ObservableObject {
         guard let process, process.isRunning, !cancelling else { return }
         cancelling = true; status = "正在取消并清理临时文件"; process.terminate()
     }
-    func quit() { saveListening(); player.stop(); cancel() }
+    func quit() { saveListening(); player.stop(); cancel(); discardPairCache() }
     var hasRunningProcess: Bool { (process?.isRunning ?? false) || scoreTask.running }
     func relocateSource() {
         guard !busy, sourceRelocationToken == nil, currentProject != nil else { return }
@@ -736,9 +795,11 @@ final class Workspace: ObservableObject {
             }
         } catch { sourceIssue = "原音频暂时无法读取：\(error.localizedDescription)" }
     }
-    private func launch(_ args: [String], token: UUID) {
+    private func launch(_ args: [String], token: UUID, pairFolder: URL? = nil) {
         let proc = Process(); proc.executableURL = Project.python; proc.arguments = [Project.source.path] + args
-        proc.environment = Project.environment
+        var environment = Project.environment
+        environment["XIANWAIWU_PAIR_CACHE"] = pairFolder?.path
+        proc.environment = environment
         let pipe = Pipe(); proc.standardOutput = pipe; proc.standardError = pipe
         do { try proc.run() } catch { processing = false; exporting = false; self.error = "无法启动音频引擎：\(error.localizedDescription)"; cleanupTask(); return }
         process = proc; started = ProcessInfo.processInfo.systemUptime
@@ -759,7 +820,14 @@ final class Workspace: ObservableObject {
             proc.waitUntilExit(); let sawTerminal = terminal
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.jobID == token else { return }
-                if !sawTerminal { self.taskError("音频引擎提前退出（\(proc.terminationStatus)），请重试。") }
+                if !sawTerminal {
+                    // A very early cancel can reach the worker before it installs its signal handler.
+                    if self.cancelling && proc.terminationReason == .uncaughtSignal && proc.terminationStatus == SIGTERM {
+                        self.receive(["event": "cancelled"])
+                    } else {
+                        self.taskError("音频引擎提前退出（\(proc.terminationStatus)），请重试。")
+                    }
+                }
                 self.processing = false; self.exporting = false; self.cancelling = false; self.progress = nil; self.process = nil
                 self.meter?.invalidate(); self.meter = nil; self.cleanupTask(); self.jobID = nil
             }
@@ -778,14 +846,23 @@ final class Workspace: ObservableObject {
             if let destination = jobDestination {
                 do {
                     let m = try JSONDecoder().decode(Manifest.self, from: Data(contentsOf: destination.appendingPathComponent("拾声分轨.json")))
-                    let record = ResultRecord(mode: m.mode, range: AudioRange(start: m.start, end: m.end), tracks: m.tracks.map { ResultTrackRecord(id: $0.id, label: $0.label, filename: $0.filename, peakDB: $0.peakDB) }, elapsed: m.elapsed, device: m.device, backend: m.backend, engineGainDB: m.engineGainDB)
+                    guard m.mode == jobMode, (m.quality ?? "standard") == jobQuality else {
+                        throw LibraryFailure("返回的分离方式与本次选择不一致，请重新分离。")
+                    }
+                    let record = ResultRecord(mode: m.mode, range: AudioRange(start: m.start, end: m.end), tracks: m.tracks.map { ResultTrackRecord(id: $0.id, label: $0.label, filename: $0.filename, peakDB: $0.peakDB) }, elapsed: m.elapsed, device: m.device, quality: m.quality, backend: m.backend, engineGainDB: m.engineGainDB)
                     if currentProject?.id == pid { saveListening() }
                     let result = try library.commitResult(projectID: pid, temporaryURL: destination, record: record, activate: belongs)
+                    if m.mode == "pair" { pairCache?.ready = true }
+                    if m.mode == "lead3", pairCache?.projectID == pid,
+                       pairCache?.range == record.range.closedRange, pairCache?.quality == jobQuality { discardPairCache() }
                     if currentProject?.id == pid {
                         let resume = player.playing, position = absoluteTime
                         currentProject = library.projects.first { $0.id == pid }
                         versions = currentProject?.results.sorted { $0.createdAt > $1.createdAt }.map { version($0, projectID: pid) } ?? []
-                        if belongs { loadResult(result, position: position, resume: resume) }
+                        if belongs {
+                            loadResult(result, position: position, resume: resume)
+                            if supportsEnhanced { enhancedSeparation = m.enhanced }
+                        }
                         saveListening()
                     }
                     if belongs { status = (m.engineGainDB ?? 0) < -0.05 ? String(format: "分离完成 · 共同降低 %.1f dB 防止过载", -(m.engineGainDB ?? 0)) : "分离完成，可以试听和导出" }
@@ -809,6 +886,9 @@ final class Workspace: ObservableObject {
             let detail = msg["message"] as? String ?? "音频处理未能完成"
             let advice: String
             switch code {
+            case "no_guitar":
+                if belongs { status = detail; guitarNotice = detail }
+                return
             case "source_changed", "source_missing":
                 advice = "请重新定位原音频，或把新文件导入为新项目。"
                 if currentProject?.id == jobProjectID { sourceIssue = detail }
@@ -826,6 +906,7 @@ final class Workspace: ObservableObject {
         if taskBelongsToCurrentBoard { error = message; status = "本次没有完成" }
     }
     private func cleanupTask() {
+        if pairCache?.ready == false { discardPairCache() }
         if let jobRoot, let id = jobProjectID { try? library.discardTemporaryResult(jobRoot, projectID: id) }
         jobRoot = nil; jobDestination = nil
     }
@@ -837,25 +918,51 @@ final class Workspace: ObservableObject {
             let peaks = Self.measureWave(url)
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.currentProject?.id == projectID, self.waveToken == token else { return }
-                try? self.library.saveWaveform(peaks, projectID: projectID, resultID: resultID, trackID: trackID)
+                guard !peaks.isEmpty else { return }
                 if resultID == nil { self.wave = peaks }
                 else if self.selectedResultID == resultID { self.trackWaves[trackID] = peaks }
+                DispatchQueue.global(qos: .utility).async { [library = self.library] in
+                    try? library.saveWaveform(peaks, projectID: projectID, resultID: resultID, trackID: trackID)
+                }
             }
         }
     }
     /// Scan every sample in bounded chunks; no synthetic or sparse substitute waveforms.
     static func measureWave(_ url: URL) -> [Float] {
-        guard let file = try? AVAudioFile(forReading: url), file.length > 0,
+        guard let file = try? AVAudioFile(forReading: url),
               let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 32768) else { return [] }
-        let bins = 1600; var peaks = [Float](repeating: 0, count: bins); var offset: Int64 = 0
-        while offset < file.length {
-            do { try file.read(into: buffer, frameCount: AVAudioFrameCount(min(32768, file.length-offset))) } catch { return [] }
-            guard buffer.frameLength > 0, let data = buffer.floatChannelData else { break }
-            for frame in 0..<Int(buffer.frameLength) {
-                let idx = min(bins-1, Int((offset+Int64(frame))*Int64(bins)/file.length))
-                for channel in 0..<Int(buffer.format.channelCount) { peaks[idx] = max(peaks[idx], abs(data[channel][frame])) }
+        let bins = 1600, length = Int(file.length), channels = Int(buffer.format.channelCount)
+        guard length > 0, length < Int.max / bins, channels > 0 else { return [] }
+        var peaks = [Float](repeating: 0, count: bins)
+        var offset = 0
+        while offset < length {
+            let count = min(Int(buffer.frameCapacity), length - offset)
+            do { try file.read(into: buffer, frameCount: AVAudioFrameCount(count)) } catch { return [] }
+            let frames = Int(buffer.frameLength)
+            if frames == 0 && offset > 0 { break } // Compressed files can report an estimated length.
+            guard frames > 0, frames <= count, let data = buffer.floatChannelData else { return [] }
+            for channel in 0..<channels {
+                let samples = data[channel]
+                // A non-finite sample must not spoil the peak of its neighbours or the global scale.
+                var sum: Float = 0
+                vDSP_sve(samples, 1, &sum, vDSP_Length(frames))
+                if !sum.isFinite {
+                    for i in 0..<frames where !samples[i].isFinite { samples[i] = 0 }
+                }
             }
-            offset += Int64(buffer.frameLength)
+            var position = offset
+            while position < offset + frames {
+                // Invert floor(frame * bins / length). A bin may span two buffers.
+                let bin = position * bins / length
+                let end = min(offset + frames, ((bin + 1) * length + bins - 1) / bins)
+                for channel in 0..<channels {
+                    var peak: Float = 0
+                    vDSP_maxmgv(data[channel] + (position - offset), 1, &peak, vDSP_Length(end - position))
+                    peaks[bin] = max(peaks[bin], peak)
+                }
+                position = end
+            }
+            offset += frames
         }
         let high = max(0.01, peaks.max() ?? 1); return peaks.map { pow(min(1, $0/high), 0.7) }
     }

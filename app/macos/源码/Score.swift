@@ -52,10 +52,18 @@ struct ScoreDocument: Codable, Equatable {
               Set(chords.map(\.id)).count == chords.count, model.utf8.count <= 200 else {
             throw LibraryFailure("乐谱数据与当前歌曲不匹配，已有乐谱已保留。")
         }
+        // Reuse only successfully parsed labels within this score. Each interval still needs validation.
+        var validLabels = Set<String>()
+        func isValidLabel(_ label: String) -> Bool {
+            if validLabels.contains(label) { return true }
+            guard GuitarChord(label) != nil else { return false }
+            validLabels.insert(label)
+            return true
+        }
         for (i, c) in chords.enumerated() {
             guard c.start.isFinite, c.end.isFinite, c.originalStart.isFinite,
                   c.start >= range.start - 0.001, c.end <= range.end + 0.001,
-                  c.end > c.start, GuitarChord(c.label) != nil, GuitarChord(c.originalLabel) != nil,
+                  c.end > c.start, isValidLabel(c.label), isValidLabel(c.originalLabel),
                   i == 0 || abs(chords[i-1].end - c.start) < 0.002 else {
                 throw LibraryFailure("乐谱的和弦或时间有误，请检查后再保存。")
             }
@@ -160,6 +168,8 @@ struct ScoreRow: Identifiable {
 
 struct GuitarChord {
     static let names = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"]
+    private static let expression = try? NSRegularExpression(
+        pattern: #"^([A-G])([#b]?)(maj13|maj11|maj9|maj7|mmaj7|m11|m9|m7b5|m7|dim7|dim|aug|sus2|sus4|7sus4|7|m|6|m6|madd9|add9|9|11|13)?(?:/([A-G][#b]?))?$"#)
     let root: Int?
     let quality: String
     let bass: Int?
@@ -168,9 +178,7 @@ struct GuitarChord {
         let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "♯", with: "#").replacingOccurrences(of: "♭", with: "b")
         if ["N", "N.C.", "NC"].contains(text) { root = nil; quality = ""; bass = nil; return }
-        let pattern = #"^([A-G])([#b]?)(maj13|maj11|maj9|maj7|mmaj7|m11|m9|m7b5|m7|dim7|dim|aug|sus2|sus4|7sus4|7|m|6|m6|madd9|add9|9|11|13)?(?:/([A-G][#b]?))?$"#
-        guard let re = try? NSRegularExpression(pattern: pattern),
-              let match = re.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) else { return nil }
+        guard let match = Self.expression?.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) else { return nil }
         func group(_ n: Int) -> String {
             Range(match.range(at: n), in: text).map { String(text[$0]) } ?? ""
         }

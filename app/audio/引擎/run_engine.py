@@ -11,6 +11,7 @@ from pathlib import Path
 import random
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -25,6 +26,12 @@ UVR_INST = "uvr-inst-hq3"
 UVR_KARA = "uvr-kara2"
 BS_KARA = "bs-karaoke-frazer-becruily"
 BS_CONFIG = "bs-karaoke-config"
+BS_VOCALS = "bs-vocals-viperx"
+VOCALS_CONFIG = "bs-vocals-viperx-config"
+BS_GABOX = "bs-karaoke-gabox-is"
+GABOX_CONFIG = "bs-karaoke-gabox-config"
+BS_SIX = "bs-six-sw"
+SIX_CONFIG = "bs-six-sw-config"
 STEMS = {
     "vocals": ("vocals",),
     "instrumental": ("instrumental",),
@@ -68,7 +75,7 @@ def load_model(path):
     return make_model(checkpoint).eval()
 
 
-def cpu_stems(model, mixture, label, shifts, overlap):
+def cpu_stems(model, mixture, label, shifts, overlap, report):
     import numpy as np
     import torch
     from demucs.apply import apply_model
@@ -89,13 +96,14 @@ def cpu_stems(model, mixture, label, shifts, overlap):
         completed += 1
         emit("progress", "分离声音", min(87, 35 + int(52 * completed / total)), label)
 
-    hook = model.register_forward_hook(report_chunk)
+    hook = model.register_forward_hook(report_chunk) if report else None
     try:
         with torch.inference_mode():
             result = apply_model(model, torch.from_numpy(mixture)[None], device="cpu",
                                  shifts=shifts, overlap=overlap, progress=False)[0]
     finally:
-        hook.remove()
+        if hook is not None:
+            hook.remove()
     return dict(zip(model.sources, np.asarray(result)))
 
 
@@ -116,43 +124,132 @@ def metal_stems(model, mixture, shifts, overlap):
     return dict(zip(converted.sources, np.asarray(result)))
 
 
-def demucs_estimates(model_path, mixture, device, quality):
+def demucs_estimates(model, mixture, device, quality, report=True):
     import numpy as np
 
-    model = load_model(model_path)
     center = mixture.mean(axis=0)
     mean = float(center.mean())
     scale = max(float(center.std(ddof=1)) if center.size > 1 else 0, 1e-8)
     normalized = (mixture - mean) / scale
     shifts, overlap = DEMUCS_QUALITY[quality]
-    emit("progress", "分离声音", 35, device)
+    if report:
+        emit("progress", "分离声音", 35, device)
     if not np.any(mixture):
         estimates = {name: np.zeros_like(mixture) for name in model.sources}
     elif device == "metal":
         estimates = metal_stems(model, normalized, shifts, overlap)
     else:
-        estimates = cpu_stems(model, normalized, device, shifts, overlap)
+        estimates = cpu_stems(model, normalized, device, shifts, overlap, report)
     estimates = {name: result * scale + mean for name, result in estimates.items()}
     estimates["instrumental"] = mixture - estimates["vocals"]
     return estimates
 
 
-def uvr_estimates(model_paths, mixture, device, quality):
+def pair_key(mixture, device, quality, model_sha):
+    # The app scopes the slot to one song and exact range. Verify the actual decoded
+    # samples as well, so a replaced source or a different decoder cannot hit it.
+    identity = f"uvr-pair-v1:{model_sha}:{device}:{quality}:{mixture.shape}:{mixture.dtype}"
+    digest = hashlib.sha256(identity.encode())
+    digest.update(mixture)
+    return digest.digest()
+
+
+def read_pair(path, key, mixture):
+    import numpy as np
+
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size != 64 + mixture.nbytes or stream.read(32) != key:
+                return None
+            expected = stream.read(32)
+            samples = np.empty_like(mixture, order="C")
+            if (stream.readinto(samples) == samples.nbytes and hashlib.sha256(samples).digest() == expected
+                    and np.isfinite(samples).all()):
+                return samples
+    except (OSError, MemoryError):
+        pass
+    return None
+
+
+def save_pair(path, key, instrumental):
+    import numpy as np
+
+    # Optional, full precision, before the linked gain and 24-bit conversion.
+    # Budget for the next float segment and three PCM24 tracks before keeping anything.
+    try:
+        next_job = instrumental.nbytes + 3 * (instrumental.nbytes * 3 // 4)
+        if shutil.disk_usage(path.parent).free < instrumental.nbytes + next_job + 64 * 1024**2:
+            return
+        samples = np.ascontiguousarray(instrumental, dtype="<f4")
+        # A private temporary file keeps failed writes invisible, including disk-full errors.
+        with tempfile.NamedTemporaryFile(dir=path.parent) as stream:
+            stream.write(key)
+            stream.write(hashlib.sha256(samples).digest())
+            stream.write(samples)
+            stream.flush()
+            os.link(stream.name, path)
+    except (OSError, MemoryError):
+        # A failed cache write must not discard the successfully separated audio.
+        pass
+
+
+def separation_models(mode, quality):
+    if quality == "guitar":
+        if mode != "music6":
+            raise ValueError("只有音乐六轨支持找回吉他。")
+        return (BS_SIX, SIX_CONFIG, "htdemucs_6s")
+    if mode == "music6":
+        return (BS_SIX, SIX_CONFIG) if quality == "enhanced" else ("htdemucs_6s",)
+    if quality == "enhanced":
+        if mode not in ("pair", "lead3"):
+            raise ValueError("精细分离仅支持双轨、三轨和音乐六轨。")
+        first = (BS_VOCALS, VOCALS_CONFIG)
+    else:
+        first = (UVR_INST,)
+    if mode == "lead3":
+        second = (BS_GABOX, GABOX_CONFIG) if quality == "enhanced" else (BS_KARA, BS_CONFIG)
+        return first + second
+    if mode in ("lead", "backing", "leadback"):
+        return first + (UVR_KARA,)
+    return first
+
+
+def first_stage_id(manifest, model_names):
+    names = (BS_VOCALS, VOCALS_CONFIG) if BS_VOCALS in model_names else (UVR_INST,)
+    return ":".join(manifest[name]["sha256"] for name in names)
+
+
+def uvr_estimates(model_paths, mixture, device, quality, instrumental=None):
     from uvr_mdx import separate
 
-    lead_requested = UVR_KARA in model_paths or BS_KARA in model_paths
+    lead_requested = any(name in model_paths for name in (UVR_KARA, BS_KARA, BS_GABOX))
     end = 59 if lead_requested else 87
     phase = "分离全部人声和乐器"
-    emit("progress", phase, 35, device)
-    instrumental = separate(UVR_INST, model_paths[UVR_INST], mixture, device, quality,
-                            lambda fraction: emit("progress", phase, 35 + round((end - 35) * fraction), device))
+    if instrumental is not None:
+        emit("progress", "已复用同一选段的双轨分离", end, device)
+    elif BS_VOCALS in model_paths:
+        phase = "精细分离人声和伴奏"
+        emit("progress", phase, 35, device)
+        # ViperX predicts all vocals. Preserve the same full-precision residual
+        # on both paths so a cached pair and a direct three-stem run agree.
+        all_vocals = roformer_lead(model_paths[BS_VOCALS], model_paths[VOCALS_CONFIG],
+                                    mixture, device, quality,
+                                    lambda fraction: emit("progress", phase, 35 + round((end - 35) * fraction), device))
+        instrumental = mixture - all_vocals
+        del all_vocals
+    else:
+        emit("progress", phase, 35, device)
+        instrumental = separate(UVR_INST, model_paths[UVR_INST], mixture, device, quality,
+                                lambda fraction: emit("progress", phase, 35 + round((end - 35) * fraction), device))
     vocals = mixture - instrumental
     if not lead_requested:
         return {"vocals": vocals, "instrumental": instrumental}
     phase = "区分主唱与和声"
     emit("progress", phase, 61, device)
-    if BS_KARA in model_paths:
-        lead = roformer_lead(model_paths[BS_KARA], model_paths[BS_CONFIG], vocals, device, quality,
+    if BS_KARA in model_paths or BS_GABOX in model_paths:
+        name, config = (BS_GABOX, GABOX_CONFIG) if BS_GABOX in model_paths else (BS_KARA, BS_CONFIG)
+        lead = roformer_lead(model_paths[name], model_paths[config], vocals, device, quality,
                              lambda fraction: emit("progress", phase, 61 + round(26 * fraction), device))
         return {"lead": lead, "harmony": vocals - lead, "instrumental": instrumental}
     harmony = separate(UVR_KARA, model_paths[UVR_KARA], vocals, device, quality,
@@ -161,7 +258,7 @@ def uvr_estimates(model_paths, mixture, device, quality):
     return {"lead": lead, "harmony": harmony, "instrumental": instrumental, "backing": mixture - lead}
 
 
-def roformer_lead(model_path, config_path, mixture, device, quality, progress):
+def roformer_model(model_path, config_path, device):
     import numpy as np
     import torch
     import yaml
@@ -185,7 +282,7 @@ def roformer_lead(model_path, config_path, mixture, device, quality, progress):
         _override_depth_from_weights(config, set(weights))
         model = create_bs_roformer_mlx(config)
         if set(dict(tree_flatten(model.parameters()))) != set(weights):
-            raise ValueError("主唱模型参数与配置不匹配，请重新准备模型。")
+            raise ValueError("分离模型参数与配置不匹配，请重新准备模型。")
         model.load_weights(list(weights.items()), strict=True)
         model.eval()
         mx.eval(model.parameters())
@@ -199,24 +296,43 @@ def roformer_lead(model_path, config_path, mixture, device, quality, progress):
         try:
             from bs_roformer import BSRoformer
         except ImportError as exc:
-            raise ValueError("缺少主唱模型的处理器运行组件，请重新运行引擎安装脚本。") from exc
+            raise ValueError("缺少分离模型的处理器运行组件，请重新运行引擎安装脚本。") from exc
 
         options = dict(config["model"])
+        # Activation checkpointing only affects training. Gabox explicitly disables skip connections.
+        options.pop("use_torch_checkpoint", None)
+        if options.pop("skip_connection", False):
+            raise ValueError("当前处理器不支持此分离模型的跳层设置。")
         if options.pop("linear_transformer_depth", 0) != 0 or options.pop("mlp_expansion_factor", 4) != 4:
-            raise ValueError("主唱模型配置不受当前处理器实现支持。")
+            raise ValueError("分离模型配置不受当前处理器实现支持。")
         torch.set_num_threads(min(8, os.cpu_count() or 1))
         try:
             model = BSRoformer(**options).eval()
             model.load_state_dict(state, strict=True)
         except (TypeError, RuntimeError) as exc:
-            raise ValueError(f"主唱模型参数与处理器配置不匹配，请重新准备引擎：{exc}") from exc
+            raise ValueError(f"分离模型参数与处理器配置不匹配，请重新准备引擎：{exc}") from exc
 
         def predict(block):
             padded = np.pad(block, ((0, 0), (0, trailing_context)), mode="reflect")
             with torch.inference_mode():
                 return model(torch.from_numpy(padded[None])).numpy()[..., :block.shape[-1]]
 
-    del state
+    return config, predict
+
+
+def roformer_lead(model_path, config_path, mixture, device, quality, progress):
+    return roformer_estimates(model_path, config_path, mixture, device, quality, progress, ("vocals",))["vocals"]
+
+
+def roformer_estimates(model_path, config_path, mixture, device, quality, progress, output_names):
+    import numpy as np
+
+    config, predict = roformer_model(model_path, config_path, device)
+    count = int(config["model"]["num_stems"])
+    # SW predicts bass first. Never assume that model order matches the player or export order.
+    names = config["training"]["instruments"] if count > 1 else output_names
+    if count != len(output_names) or len(names) != count or set(names) != set(output_names):
+        raise ValueError("分离模型的音轨与所选模式不匹配，请重新准备模型。")
     chunk_length = int(config["audio"]["chunk_size"])
     overlap = int(config["inference"]["num_overlap"]) * (2 if quality == "precise" else 1)
     stride = chunk_length // overlap
@@ -224,7 +340,7 @@ def roformer_lead(model_path, config_path, mixture, device, quality, progress):
     starts = list(range(0, max(1, frames - chunk_length + 1), stride))
     if frames > chunk_length and starts[-1] != frames - chunk_length:
         starts.append(frames - chunk_length)
-    result = np.zeros_like(mixture, dtype=np.float32)
+    result = np.zeros((count, 2, frames), dtype=np.float32)
     counter = np.zeros(frames, dtype=np.float32)
     window = np.hamming(chunk_length).astype(np.float32)
     for index, start in enumerate(starts):
@@ -233,22 +349,147 @@ def roformer_lead(model_path, config_path, mixture, device, quality, progress):
         if live < chunk_length:
             block = np.pad(block, ((0, 0), (0, chunk_length - live)), mode="reflect")
         value = predict(block)
-        value = value[0, 0] if value.ndim == 4 else value[0]
         if quality == "precise":
-            inverted = predict(-block)
-            inverted = inverted[0, 0] if inverted.ndim == 4 else inverted[0]
-            value = (value - inverted) * 0.5
-        if value.shape != (2, chunk_length):
-            raise ValueError("主唱模型返回的音频长度异常，请重新准备引擎或切换处理器。")
-        result[:, start:start + live] += value[:, :live] * window[:live]
+            value = (value - predict(-block)) * 0.5
+        if count == 1 and value.ndim == 3:
+            value = value[:, None]
+        if value.shape != (1, count, 2, chunk_length):
+            raise ValueError("分离模型返回的音轨数量或长度异常，请重新准备引擎或切换处理器。")
+        result[..., start:start + live] += value[0, ..., :live] * window[:live]
         counter[start:start + live] += window[:live]
         progress((index + 1) / len(starts))
-    return result / np.maximum(counter, 1e-8)
+    result /= np.maximum(counter, 1e-8)
+    return dict(zip(names, result))
 
 
-def decode(source, ffmpeg):
+class NoGuitar(ValueError):
+    """The requested operation could not isolate a reliable candidate."""
+
+
+def guitar_candidate(mix, guitar, other, piano, predict):
+    """Only reconsider near-total misses. Both estimates must support the same sound."""
     import numpy as np
 
+    def level(x):
+        return float(np.sqrt(np.mean(x * x, dtype=np.float64)))
+
+    def similarity(x, y):
+        return float(np.mean(x * y, dtype=np.float64)) / max(1e-16, level(x) * level(y))
+
+    volume = level(other)
+    if (other.shape[-1] < 3 * RATE or volume < max(1e-5, 0.05 * level(mix))
+            or level(guitar) > 0.06 * volume):
+        return None
+    first = predict(mix) - guitar
+    if level(first) < 0.25 * volume or similarity(first, other) < 0.5:
+        return None
+    second = predict(other)
+    if level(second) < 0.25 * volume or similarity(second, other) < 0.5:
+        return None
+
+    agreement = similarity(first, second)
+    residual = level(other - second) / volume
+    if residual < 0.5:
+        # The second pass claimed almost the entire track. Electric keys can fool both
+        # passes. Require a near-null residual and stronger evidence if no keys were split.
+        if residual > 0.1 or agreement < 0.8:
+            return None
+        if level(piano) > 0.1 * volume and abs(similarity(second, piano)) < 0.1:
+            # The full-mix estimate can include the already separated piano. Account
+            # for at most one copy when checking agreement, never in the output audio.
+            scale = np.mean(first * piano, dtype=np.float64) / level(piano)**2
+            if similarity(first - piano * float(np.clip(scale, 0, 1)), second) < 0.9:
+                return None
+        elif agreement < 0.96:
+            return None
+    elif agreement < 0.94:
+        return None
+
+    from scipy.signal import istft, stft
+
+    # Soft masks share one gain across stereo channels. Only use phase and audio
+    # from 'other', never add a second copy of the voice or rhythm section.
+    params = dict(nperseg=2048, noverlap=1536)
+
+    def spectrum(x):
+        return stft(x, **params)[2]
+
+    def energy(x):
+        return np.sum(x.real ** 2 + x.imag ** 2, axis=0)
+
+    source = spectrum(other)
+
+    def support(estimate):
+        part = spectrum(estimate)
+        power = energy(part)
+        return power / (power + energy(source - part) + 1e-18)
+
+    power = energy(source)
+    mask = power / (power + 0.5 * energy(spectrum(piano)) + 1e-18)
+    mask *= support(second) ** 0.75 * support(first) ** 0.15
+    candidate = istft(source * mask, **params)[1][:, :other.shape[-1]]
+    return candidate if level(candidate) >= 0.2 * volume else None
+
+
+def recover_guitar(mixture, estimates, model_path, device, progress):
+    import numpy as np
+
+    model = None
+
+    def predict(samples):
+        nonlocal model
+        if model is None:
+            model = load_model(model_path)
+        return demucs_estimates(model, samples, device, "standard", report=False)["guitar"]
+
+    guitar, other, piano = (estimates[k] for k in ("guitar", "other", "piano"))
+    frames = mixture.shape[-1]
+    transfer = np.zeros_like(other)
+    # Use short local decisions so a guitar elsewhere in a song can't enable a
+    # transfer here. Crossfade adjacent decisions, including a rejected neighbour.
+    width, overlap = 7 * RATE, RATE // 4
+    start = previous_end = 0
+    while start < frames:
+        end = min(start + width, frames)
+        span = slice(start, end)
+        part = guitar_candidate(mixture[:, span], guitar[:, span], other[:, span], piano[:, span], predict)
+        if previous_end > start:
+            fade = np.linspace(0, 1, previous_end - start, dtype=np.float32)
+            transfer[:, start:previous_end] *= 1 - fade
+            if part is not None:
+                part[:, :len(fade)] *= fade
+        if part is not None:
+            transfer[:, span] += part
+        progress(end / frames)
+        if end == frames:
+            break
+        previous_end = end
+        start = min(end - overlap, frames - 3 * RATE)
+    if not np.any(transfer):
+        raise NoGuitar("未找到能单独补回的吉他，已保留原版。")
+    # A new peak must never trigger extra group attenuation on the four untouched tracks.
+    updated = guitar + transfer, other - transfer
+    if max(np.max(np.abs(x)) for x in (guitar, other, *updated)) >= 1:
+        raise NoGuitar("补回后音量可能过载，已保留原版。")
+    estimates["guitar"], estimates["other"] = updated
+
+
+def decode(source, ffmpeg, prepared=False):
+    import numpy as np
+
+    if prepared:
+        # audio_job already cut and converted this internal file. Keep the
+        # general decoder for external files and other WAV layouts.
+        try:
+            import soundfile as sf
+            with sf.SoundFile(source) as audio:
+                if (audio.channels, audio.samplerate, audio.subtype) == (2, RATE, "FLOAT"):
+                    samples = audio.read(dtype="float32")
+                    if len(samples) != audio.frames or not len(samples) or not np.isfinite(samples).all():
+                        raise ValueError("选段音频不完整或包含异常采样值，请重新选择。")
+                    return samples.T.copy()
+        except (ImportError, OSError, RuntimeError):
+            pass
     result = subprocess.run([ffmpeg, "-hide_banner", "-v", "error", "-nostdin", "-i", str(source),
                              "-map", "0:a:0", "-f", "f32le", "-ac", "2", "-ar", str(RATE), "pipe:1"],
                             check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -277,9 +518,11 @@ def write_stems(output_dir, results, ffmpeg):
         try:
             for name, track in results.items():
                 draft = Path(tmp) / f"{name}.wav"
+                interleaved = np.multiply(track.T, gain, dtype="<f4", order="C")
                 subprocess.run([ffmpeg, "-hide_banner", "-v", "error", "-nostdin", "-f", "f32le",
                                 "-ar", str(RATE), "-ac", "2", "-i", "pipe:0", "-c:a", "pcm_s24le",
-                                str(draft)], input=(track.T * gain).astype("<f4").tobytes(), check=True)
+                                str(draft)], input=memoryview(interleaved).cast("B"), check=True)
+                del interleaved
             for name in results:
                 filename = f"{name}.wav"
                 target = output_dir / filename
@@ -308,33 +551,28 @@ def run(args, device, initial_progress):
 
     started = time.monotonic()
     manifest = json.loads((ROOT / "模型清单.json").read_text(encoding="utf-8"))
+    model_names = separation_models(args.mode, args.quality)
     if os.environ.get("XIANWAIWU_PACKAGED") == "1":
         sys.path.insert(0, str(ROOT.parent))
         from model_store import ensure_files
-        names = ((UVR_INST, BS_KARA, BS_CONFIG) if args.mode == "lead3" else
-                 (UVR_INST, UVR_KARA) if args.mode in ("lead", "backing", "leadback") else
-                 ("htdemucs_6s",) if args.mode == "music6" else (UVR_INST,))
-        ensure_files([manifest[name] for name in names], CHECKPOINTS,
+        ensure_files([manifest[name] for name in model_names], CHECKPOINTS,
                      lambda done, total, name: emit("progress", f"首次准备模型 {done / 1e6:.1f}/{total / 1e6:.1f} MB", min(3, int(3 * done / total)), device))
     uvr_runtime = "onnx" if device == "metal" else "onnxruntime"
-    if args.mode == "lead3":
-        model_names = (UVR_INST, BS_KARA, BS_CONFIG)
-        if find_spec(uvr_runtime) is None:
-            raise ValueError("缺少人声分离运行组件，请重新运行引擎安装脚本。")
-    elif args.mode in ("lead", "backing", "leadback"):
-        model_names = (UVR_INST, UVR_KARA)
-        if find_spec(uvr_runtime) is None:
-            raise RuntimeError("当前缺少 UVR 推理工具，请先运行安装脚本。")
-    elif args.mode == "music6":
-        model_names = ("htdemucs_6s",)
-    elif (CHECKPOINTS / manifest[UVR_INST]["filename"]).is_file() and find_spec(uvr_runtime) is not None:
-        model_names = (UVR_INST,)
-    else:
+    if UVR_INST in model_names and len(model_names) > 1 and find_spec(uvr_runtime) is None:
+        raise ValueError("缺少人声分离运行组件，请重新运行引擎安装脚本。")
+    if model_names == (UVR_INST,) and (not (CHECKPOINTS / manifest[UVR_INST]["filename"]).is_file()
+                                      or find_spec(uvr_runtime) is None):
         model_names = ("htdemucs",)
         emit("fallback", "UVR 尚未准备好，使用 Demucs 研究模型", initial_progress, device)
 
     model_name = "+".join(model_names)
-    if BS_KARA in model_names:
+    if BS_SIX in model_names:
+        backend = "mlx-bsroformer-sw" if device == "metal" else "torch-bsroformer-sw"
+        if args.quality == "guitar":
+            backend += "+demucs-guitar"
+    elif BS_VOCALS in model_names:
+        backend = "mlx-bsroformer-viperx" if device == "metal" else "torch-bsroformer-viperx"
+    elif BS_KARA in model_names:
         backend = "mlx-uvr-bsroformer" if device == "metal" else "torch-uvr-bsroformer"
     elif UVR_INST in model_names:
         backend = "mlx-uvr" if device == "metal" else "onnxruntime-uvr"
@@ -343,13 +581,37 @@ def run(args, device, initial_progress):
     emit("progress", "检查本地模型", initial_progress, device, model=model_name, backend=backend)
     weights = {name: verified_checkpoint(manifest[name], name) for name in model_names}
     emit("progress", "读取音频", max(12, initial_progress), device)
-    mixture = decode(source, ffmpeg)
+    mixture = decode(source, ffmpeg, args.prepared_wav)
+    if args.quality == "guitar" and mixture.shape[-1] < 3 * RATE:
+        raise NoGuitar("找回吉他需要至少 3 秒。请选长一点的片段，已保留原版。")
+    cache = os.environ.get("XIANWAIWU_PAIR_CACHE")
+    cache_path = None
+    instrumental = None
+    vocal_job = UVR_INST in weights or BS_VOCALS in weights
+    if cache and args.mode in ("pair", "lead3") and vocal_job and mixture.nbytes <= 256 * 1024**2:
+        cache_path = Path(cache) / "instrumental.f32"
+        key = pair_key(mixture, device, args.quality, first_stage_id(manifest, model_names))
+        if args.mode == "lead3":
+            instrumental = read_pair(cache_path, key, mixture)
     emit("progress", "准备分离", max(24, initial_progress), device)
     infer_start = time.monotonic()
-    if UVR_INST in model_names:
-        estimates = uvr_estimates(weights, mixture, device, args.quality)
+    if BS_SIX in weights:
+        phase = "精细分离音乐六轨"
+        recover = args.quality == "guitar"
+        steps = 32 if recover else 52
+        emit("progress", phase, 35, device)
+        estimates = roformer_estimates(weights[BS_SIX], weights[SIX_CONFIG], mixture, device, args.quality,
+                                       lambda fraction: emit("progress", phase, 35 + round(steps * fraction), device),
+                                       output_names)
+        if recover:
+            phase = "核对原曲与「其他」中的吉他"
+            emit("progress", phase, 67, device)
+            recover_guitar(mixture, estimates, weights["htdemucs_6s"], device,
+                           lambda fraction: emit("progress", phase, 67 + round(20 * fraction), device))
+    elif vocal_job:
+        estimates = uvr_estimates(weights, mixture, device, args.quality, instrumental)
     else:
-        estimates = demucs_estimates(weights[model_name], mixture, device, args.quality)
+        estimates = demucs_estimates(load_model(weights[model_name]), mixture, device, args.quality)
     infer_seconds = time.monotonic() - infer_start
     results = {name: estimates[name] for name in output_names}
 
@@ -359,6 +621,8 @@ def run(args, device, initial_progress):
     except (OSError, subprocess.CalledProcessError) as exc:
         print(str(exc), file=sys.stderr)
         raise ValueError("保存失败。请检查目录权限、同名文件和磁盘剩余空间。") from exc
+    if args.mode == "pair" and cache_path is not None:
+        save_pair(cache_path, key, estimates["instrumental"])
     emit("done", "分离完成", 100, device, model=model_name,
          backend=backend, quality=args.quality,
          elapsed=round(time.monotonic() - started, 3),
@@ -373,10 +637,11 @@ def cancel_job(*_):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", type=Path, required=True)
+    parser.add_argument("--prepared-wav", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--mode", choices=STEMS, required=True)
     parser.add_argument("--device", choices=("auto", "cpu", "metal"), default="auto")
-    parser.add_argument("--quality", choices=DEMUCS_QUALITY, default="standard")
+    parser.add_argument("--quality", choices=(*DEMUCS_QUALITY, "enhanced", "guitar"), default="standard")
     parser.add_argument("--metal-worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     signal.signal(signal.SIGTERM, cancel_job)
@@ -407,6 +672,9 @@ def main():
         if not args.metal_worker:
             emit("error", "已取消分离", 0)
         return 130
+    except NoGuitar as exc:
+        emit("error", str(exc), 0, args.device, code="no_guitar")
+        return 2
     except Exception as exc:
         print(f"{type(exc).__name__}: {exc}", file=sys.stderr)
         message = str(exc) if isinstance(exc, ValueError) else "本机分离失败。请尝试更短的选区或切换处理器。"

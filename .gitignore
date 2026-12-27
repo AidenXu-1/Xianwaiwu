@@ -24,6 +24,9 @@ __pycache__/
 *.dmg
 *.pkg
 /scratch/
+/app/audio/引擎/模型/
+/app/audio/乐谱/weights/
+/app/audio/样本/原始分轨混音/
 /app/macos/构建缓存/
 /app/macos/工作缓存/
 xcuserdata/
