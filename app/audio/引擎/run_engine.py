@@ -11,11 +11,12 @@ from pathlib import Path
 import random
 import shutil
 import signal
-import stat
 import subprocess
 import sys
 import tempfile
 import time
+
+from roformer_accel import BlockReuse, indexed_state, read_samples, store_samples
 
 RATE = 44_100
 SEED = 214
@@ -155,43 +156,13 @@ def pair_key(mixture, device, quality, model_sha):
 
 
 def read_pair(path, key, mixture):
-    import numpy as np
-
-    try:
-        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
-            info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_size != 64 + mixture.nbytes or stream.read(32) != key:
-                return None
-            expected = stream.read(32)
-            samples = np.empty_like(mixture, order="C")
-            if (stream.readinto(samples) == samples.nbytes and hashlib.sha256(samples).digest() == expected
-                    and np.isfinite(samples).all()):
-                return samples
-    except (OSError, MemoryError):
-        pass
-    return None
+    return read_samples(path, key, mixture.shape)
 
 
 def save_pair(path, key, instrumental):
-    import numpy as np
-
-    # Optional, full precision, before the linked gain and 24-bit conversion.
-    # Budget for the next float segment and three PCM24 tracks before keeping anything.
-    try:
-        next_job = instrumental.nbytes + 3 * (instrumental.nbytes * 3 // 4)
-        if shutil.disk_usage(path.parent).free < instrumental.nbytes + next_job + 64 * 1024**2:
-            return
-        samples = np.ascontiguousarray(instrumental, dtype="<f4")
-        # A private temporary file keeps failed writes invisible, including disk-full errors.
-        with tempfile.NamedTemporaryFile(dir=path.parent) as stream:
-            stream.write(key)
-            stream.write(hashlib.sha256(samples).digest())
-            stream.write(samples)
-            stream.flush()
-            os.link(stream.name, path)
-    except (OSError, MemoryError):
-        # A failed cache write must not discard the successfully separated audio.
-        pass
+    # Reserve room for the next float segment and three PCM24 tracks.
+    next_job = instrumental.nbytes + 3 * (instrumental.nbytes * 3 // 4)
+    store_samples(path, key, instrumental, next_job)
 
 
 def separation_models(mode, quality):
@@ -220,8 +191,13 @@ def first_stage_id(manifest, model_names):
     return ":".join(manifest[name]["sha256"] for name in names)
 
 
-def uvr_estimates(model_paths, mixture, device, quality, instrumental=None):
+def uvr_estimates(model_paths, mixture, device, quality, instrumental=None, prepare=None):
     from uvr_mdx import separate
+
+    def voice(name, config, samples, report):
+        if prepare is None:
+            return roformer_lead(model_paths[name], model_paths[config], samples, device, quality, report)
+        return roformer_blocks(prepare(name, config), samples, quality, report, ("vocals",))["vocals"]
 
     lead_requested = any(name in model_paths for name in (UVR_KARA, BS_KARA, BS_GABOX))
     end = 59 if lead_requested else 87
@@ -233,9 +209,8 @@ def uvr_estimates(model_paths, mixture, device, quality, instrumental=None):
         emit("progress", phase, 35, device)
         # ViperX predicts all vocals. Preserve the same full-precision residual
         # on both paths so a cached pair and a direct three-stem run agree.
-        all_vocals = roformer_lead(model_paths[BS_VOCALS], model_paths[VOCALS_CONFIG],
-                                    mixture, device, quality,
-                                    lambda fraction: emit("progress", phase, 35 + round((end - 35) * fraction), device))
+        all_vocals = voice(BS_VOCALS, VOCALS_CONFIG, mixture,
+                           lambda fraction: emit("progress", phase, 35 + round((end - 35) * fraction), device))
         instrumental = mixture - all_vocals
         del all_vocals
     else:
@@ -249,8 +224,8 @@ def uvr_estimates(model_paths, mixture, device, quality, instrumental=None):
     emit("progress", phase, 61, device)
     if BS_KARA in model_paths or BS_GABOX in model_paths:
         name, config = (BS_GABOX, GABOX_CONFIG) if BS_GABOX in model_paths else (BS_KARA, BS_CONFIG)
-        lead = roformer_lead(model_paths[name], model_paths[config], vocals, device, quality,
-                             lambda fraction: emit("progress", phase, 61 + round(26 * fraction), device))
+        lead = voice(name, config, vocals,
+                     lambda fraction: emit("progress", phase, 61 + round(26 * fraction), device))
         return {"lead": lead, "harmony": vocals - lead, "instrumental": instrumental}
     harmony = separate(UVR_KARA, model_paths[UVR_KARA], vocals, device, quality,
                        lambda fraction: emit("progress", phase, 61 + round(26 * fraction), device))
@@ -258,17 +233,34 @@ def uvr_estimates(model_paths, mixture, device, quality, instrumental=None):
     return {"lead": lead, "harmony": harmony, "instrumental": instrumental, "backing": mixture - lead}
 
 
-def roformer_model(model_path, config_path, device):
-    import numpy as np
-    import torch
+def roformer_model(model_path, config_path, device, *, verified_digest=None, blocks=None, config_digest=None):
     import yaml
 
     config = yaml.load(config_path.read_text(encoding="utf-8"), Loader=yaml.FullLoader)
+
+    def load():
+        return roformer_predictor(model_path, config, device, verified_digest)
+
+    if blocks is not None and verified_digest and config_digest and device == "metal":
+        return config, blocks.wrap((verified_digest, config_digest), config, load)
+    return config, load()
+
+
+def roformer_predictor(model_path, config, device, verified_digest):
+    import numpy as np
+
     # PyTorch iSTFT omits a partial final hop unless length is provided. Give
     # both backends the same trailing context, then crop without a leading shift.
     trailing_context = int(config["model"]["stft_hop_length"])
-    state = torch.load(model_path, map_location="cpu", weights_only=True)
-    state = state.get("state_dict", state.get("model", state))
+    state = indexed_state(model_path, verified_digest) if device == "metal" else None
+    if state is None:
+        import torch
+        state = torch.load(model_path, map_location="cpu", weights_only=True)
+        state = state.get("state_dict", state.get("model", state))
+    options = config["model"]
+    # Mega has a narrower mask head (2x) but retains the standard 4x transformer.
+    compact_head = (config.get("training", {}).get("target_instrument") in ("electric-guitar", "keys")
+                    and options.get("mlp_expansion_factor") == 2 and options["num_stems"] == 1)
     if device == "metal":
         import mlx.core as mx
         from mlx.utils import tree_flatten
@@ -280,7 +272,13 @@ def roformer_model(model_path, config_path, device):
         mx.set_default_device(mx.gpu)
         weights = convert_torch_to_mlx_weights(state)
         _override_depth_from_weights(config, set(weights))
-        model = create_bs_roformer_mlx(config)
+        if compact_head:
+            from mlx_audio_separator.separator.models.roformer.bs_roformer import MaskEstimator
+            model = create_bs_roformer_mlx({**config, "model": dict(options, mlp_expansion_factor=4)})
+            model.mask_estimators_0 = MaskEstimator(dim=options["dim"], dim_inputs=model.band_split.dim_inputs,
+                                                    depth=options["mask_estimator_depth"], mlp_expansion_factor=2)
+        else:
+            model = create_bs_roformer_mlx(config)
         if set(dict(tree_flatten(model.parameters()))) != set(weights):
             raise ValueError("分离模型参数与配置不匹配，请重新准备模型。")
         model.load_weights(list(weights.items()), strict=True)
@@ -303,12 +301,17 @@ def roformer_model(model_path, config_path, device):
         options.pop("use_torch_checkpoint", None)
         if options.pop("skip_connection", False):
             raise ValueError("当前处理器不支持此分离模型的跳层设置。")
-        if options.pop("linear_transformer_depth", 0) != 0 or options.pop("mlp_expansion_factor", 4) != 4:
+        if options.pop("linear_transformer_depth", 0) != 0 or options.pop("mlp_expansion_factor", 4) != (2 if compact_head else 4):
             raise ValueError("分离模型配置不受当前处理器实现支持。")
         torch.set_num_threads(min(8, os.cpu_count() or 1))
         try:
-            model = BSRoformer(**options).eval()
+            model = BSRoformer(**options)
+            if compact_head:
+                from bs_roformer.bs_roformer import MaskEstimator
+                model.mask_estimators[0] = MaskEstimator(dim=options["dim"], dim_inputs=model.band_split.dim_inputs,
+                                                          depth=options["mask_estimator_depth"], mlp_expansion_factor=2)
             model.load_state_dict(state, strict=True)
+            model.eval()
         except (TypeError, RuntimeError) as exc:
             raise ValueError(f"分离模型参数与处理器配置不匹配，请重新准备引擎：{exc}") from exc
 
@@ -317,7 +320,7 @@ def roformer_model(model_path, config_path, device):
             with torch.inference_mode():
                 return model(torch.from_numpy(padded[None])).numpy()[..., :block.shape[-1]]
 
-    return config, predict
+    return predict
 
 
 def roformer_lead(model_path, config_path, mixture, device, quality, progress):
@@ -325,9 +328,13 @@ def roformer_lead(model_path, config_path, mixture, device, quality, progress):
 
 
 def roformer_estimates(model_path, config_path, mixture, device, quality, progress, output_names):
+    return roformer_blocks(roformer_model(model_path, config_path, device), mixture, quality, progress, output_names)
+
+
+def roformer_blocks(prepared, mixture, quality, progress, output_names):
     import numpy as np
 
-    config, predict = roformer_model(model_path, config_path, device)
+    config, predict = prepared
     count = int(config["model"]["num_stems"])
     # SW predicts bass first. Never assume that model order matches the player or export order.
     names = config["training"]["instruments"] if count > 1 else output_names
@@ -366,45 +373,176 @@ class NoGuitar(ValueError):
     """The requested operation could not isolate a reliable candidate."""
 
 
-def guitar_candidate(mix, guitar, other, piano, predict):
+def guitar_experts(manifest, device, used, download_progress):
+    """Prepare each auxiliary model only if an ambiguous segment needs it."""
+    loaded = {}
+
+    def predict(instrument, samples):
+        if instrument not in loaded:
+            name = "bs-mega-" + instrument
+            records = [manifest[name], manifest[name + "-config"]]
+            if os.environ.get("XIANWAIWU_PACKAGED") == "1":
+                from model_store import ensure_files
+                ensure_files(records, CHECKPOINTS, download_progress)
+            paths = [verified_checkpoint(record, name) for record in records]
+            config, infer = roformer_model(*paths, device)
+            if config["training"].get("target_instrument") != instrument or config["model"]["num_stems"] != 1:
+                raise ValueError("吉他与键盘核对模型配置不匹配。")
+            loaded[instrument] = int(config["audio"]["chunk_size"]), infer
+            used.append(name)
+        size, infer = loaded[instrument]
+        import numpy as np
+        frames = samples.shape[-1]
+        if frames > size:
+            raise ValueError("核对片段超出模型支持的长度。")
+        block = np.pad(samples, ((0, 0), (0, size - frames)), mode="reflect")
+        estimate = infer(block)
+        if estimate.shape != (1, 2, size) or not np.isfinite(estimate).all():
+            raise ValueError("吉他与键盘核对结果异常。")
+        return estimate[0, :, :frames]
+
+    return predict
+
+
+def _level(x):
+    import numpy as np
+    return float(np.sqrt(np.mean(x * x, dtype=np.float64)))
+
+
+def _similarity(x, y):
+    import numpy as np
+    return float(np.mean(x * y, dtype=np.float64)) / max(1e-16, _level(x) * _level(y))
+
+
+def keyboard_overlap(mix, other, piano, first, second, expert):
+    """Second opinion for an almost-full claim on 'other'. Never borrow from piano."""
+    import numpy as np
+    from scipy.signal import istft, stft
+
+    volume = _level(other)
+    has_piano = _level(piano) >= 0.1 * volume
+    if (_similarity(first, second) < (0.8 if has_piano else 0.88)
+            or _similarity(second, other) < (0.9 if has_piano else 0.65)):
+        return None
+    params = dict(nperseg=2048, noverlap=1792)
+
+    def spectrum(x):
+        return stft(x, **params)[2]
+
+    def energy(x):
+        return np.sum(x.real**2 + x.imag**2, axis=0)
+
+    source = spectrum(other)
+    power = energy(source)
+    if has_piano:
+        # A dedicated electric guitar estimate must agree with both views
+        # and disagree with the already isolated keys.
+        guide = expert("electric-guitar", mix)
+        if (_level(guide) < 0.35 * volume or _similarity(guide, second) < 0.8
+                or _similarity(guide, first) < 0.75 or abs(_similarity(guide, piano)) > 0.15):
+            return None
+        ratio = (spectrum(guide) * source.conj()).sum(axis=0) / (power + 1e-18)
+        # Limit both the transfer and the remainder to the available magnitude.
+        ratio /= np.maximum(1, abs(ratio))
+        gain = 1 - (1 - ratio) / np.maximum(1, abs(1 - ratio))
+    else:
+        # Clean strums and electric keys can share fundamentals. Require an
+        # independent, dark keys layer and correlated upper partials.
+        hz = np.fft.rfftfreq(params["nperseg"], 1 / RATE).astype(np.float32)
+        upper = (hz >= 1200) & (hz <= 6000)
+        bright = np.sqrt(power[upper].sum(axis=0))
+        if power[upper].sum() < 0.1 * power.sum() or bright.std() < 0.55 * bright.mean():
+            return None
+        guide = expert("keys", mix)
+        keys = energy(spectrum(guide))
+        if (_level(guide) < 0.2 * volume or _similarity(guide, other) < 0.35
+                or keys[hz >= 1200].sum() > 0.02 * keys.sum()):
+            return None
+        bright -= bright.mean()
+        keyboard = np.sqrt(keys.sum(axis=0))
+        if abs(_similarity(bright, keyboard - keyboard.mean())) > 0.5:
+            return None
+
+        def support(estimate):
+            spec = spectrum(estimate)
+            band = spec[:, upper]
+            dot = (band * source[:, upper].conj()).real.sum()
+            if dot < 0.9 * np.sqrt(energy(band).sum() * power[upper].sum()):
+                return 0.0
+            strength = energy(spec)
+            return strength / (strength + energy(source - spec) + 1e-18)
+
+        # Below the bright band, retain only components moving with the attack.
+        envelope = np.sqrt(power)
+        envelope -= envelope.mean(axis=1, keepdims=True)
+        sync = (envelope @ bright) / (np.linalg.norm(envelope, axis=1) * np.linalg.norm(bright) + 1e-16)
+        low = 1 / (1 + (hz / 1100)**10)
+        gate = 1 - low * (1 - np.clip((sync - 0.35) / 0.2, 0, 1))
+        gain = gate[:, None] * support(first)**0.15 * support(second)**0.75
+        gain *= power / (power + 2 * keys + 1e-18)
+    part = istft(source * gain, **params)[1][:, :other.shape[-1]]
+    return part if _level(part) >= 0.3 * volume else None
+
+
+def guitar_candidate(mix, guitar, other, piano, predict, expert=None, resplit=None, mix_prediction=None):
     """Only reconsider near-total misses. Both estimates must support the same sound."""
     import numpy as np
 
-    def level(x):
-        return float(np.sqrt(np.mean(x * x, dtype=np.float64)))
-
-    def similarity(x, y):
-        return float(np.mean(x * y, dtype=np.float64)) / max(1e-16, level(x) * level(y))
-
-    volume = level(other)
-    if (other.shape[-1] < 3 * RATE or volume < max(1e-5, 0.05 * level(mix))
-            or level(guitar) > 0.06 * volume):
+    volume = _level(other)
+    if (other.shape[-1] < 3 * RATE or volume < max(1e-5, 0.05 * _level(mix))
+            or _level(guitar) > 0.06 * volume):
         return None
-    first = predict(mix) - guitar
-    if level(first) < 0.25 * volume or similarity(first, other) < 0.5:
+    if mix_prediction is None:
+        mix_prediction = predict(mix)
+    first = mix_prediction - guitar
+    if _level(first) < 0.25 * volume or _similarity(first, other) < 0.5:
         return None
     second = predict(other)
-    if level(second) < 0.25 * volume or similarity(second, other) < 0.5:
+    if _level(second) < 0.25 * volume or _similarity(second, other) < 0.5:
         return None
 
-    agreement = similarity(first, second)
-    residual = level(other - second) / volume
+    agreement = _similarity(first, second)
+    residual = _level(other - second) / volume
+    accepted = agreement >= 0.94
     if residual < 0.5:
-        # The second pass claimed almost the entire track. Electric keys can fool both
-        # passes. Require a near-null residual and stronger evidence if no keys were split.
-        if residual > 0.1 or agreement < 0.8:
+        # An almost complete claim on 'other' may include a keyboard.
+        accepted = False
+        if residual <= 0.1 and agreement >= 0.8:
+            if _level(piano) > 0.1 * volume and abs(_similarity(second, piano)) < 0.1:
+                scale = np.mean(first * piano, dtype=np.float64) / _level(piano)**2
+                accepted = _similarity(first - piano * float(np.clip(scale, 0, 1)), second) >= 0.9
+            else:
+                accepted = agreement >= 0.96
+    if not accepted:
+        if expert is None:
             return None
-        if level(piano) > 0.1 * volume and abs(similarity(second, piano)) < 0.1:
-            # The full-mix estimate can include the already separated piano. Account
-            # for at most one copy when checking agreement, never in the output audio.
-            scale = np.mean(first * piano, dtype=np.float64) / level(piano)**2
-            if similarity(first - piano * float(np.clip(scale, 0, 1)), second) < 0.9:
-                return None
-        elif agreement < 0.96:
-            return None
-    elif agreement < 0.94:
-        return None
+        part = keyboard_overlap(mix, other, piano, first, second, expert)
+        if part is not None or resplit is None or agreement < 0.7 or _similarity(second, other) < 0.65:
+            return part
 
+        # Surrounding audio may split the same keyboard between piano and other.
+        # Retry once with short context. Its output can guide a mask but cannot
+        # supply any audio to the full-length result.
+        local = resplit(mix)
+        guide = guitar_candidate(mix, local["guitar"], local["other"], local["piano"], predict,
+                                 expert, mix_prediction=mix_prediction)
+        if (guide is None or _similarity(guide, other) < 0.5 or _similarity(guide, second) < 0.6
+                or _similarity(guide, first) < 0.5 or abs(_similarity(guide, piano)) > 0.15):
+            return None
+        return masked_guitar(other, piano, guide)
+
+    # Both passes can agree on an electric piano buried in 'other', even
+    # with bright synths playing over it. Check before making any transfer.
+    if expert is not None and _level(piano) < 0.1 * volume:
+        keys = expert("keys", mix)
+        if _level(keys) >= 0.2 * volume and _similarity(keys, second) > 0.8:
+            return None
+
+    return masked_guitar(other, piano, second, first)
+
+
+def masked_guitar(other, piano, guide, first=None):
+    import numpy as np
     from scipy.signal import istft, stft
 
     # Soft masks share one gain across stereo channels. Only use phase and audio
@@ -426,12 +564,15 @@ def guitar_candidate(mix, guitar, other, piano, predict):
 
     power = energy(source)
     mask = power / (power + 0.5 * energy(spectrum(piano)) + 1e-18)
-    mask *= support(second) ** 0.75 * support(first) ** 0.15
+    if first is None:
+        mask *= support(guide)
+    else:
+        mask *= support(guide) ** 0.75 * support(first) ** 0.15
     candidate = istft(source * mask, **params)[1][:, :other.shape[-1]]
-    return candidate if level(candidate) >= 0.2 * volume else None
+    return candidate if _level(candidate) >= 0.2 * _level(other) else None
 
 
-def recover_guitar(mixture, estimates, model_path, device, progress):
+def recover_guitar(mixture, estimates, model_path, device, progress, expert=None, resplit=None):
     import numpy as np
 
     model = None
@@ -452,7 +593,16 @@ def recover_guitar(mixture, estimates, model_path, device, progress):
     while start < frames:
         end = min(start + width, frames)
         span = slice(start, end)
-        part = guitar_candidate(mixture[:, span], guitar[:, span], other[:, span], piano[:, span], predict)
+        # A retry uses the same mix. Cache only its expert predictions for this window.
+        probes = {}
+
+        def probe(name, samples):
+            if name not in probes:
+                probes[name] = expert(name, samples)
+            return probes[name]
+
+        part = guitar_candidate(mixture[:, span], guitar[:, span], other[:, span], piano[:, span],
+                                predict, probe if expert else None, resplit if frames > width else None)
         if previous_end > start:
             fade = np.linspace(0, 1, previous_end - start, dtype=np.float32)
             transfer[:, start:previous_end] *= 1 - fade
@@ -466,6 +616,8 @@ def recover_guitar(mixture, estimates, model_path, device, progress):
         previous_end = end
         start = min(end - overlap, frames - 3 * RATE)
     if not np.any(transfer):
+        if frames > width:
+            raise NoGuitar("未补回吉他，已保留原版。可回原曲选约 7 秒做精细分离再试。")
         raise NoGuitar("未找到能单独补回的吉他，已保留原版。")
     # A new peak must never trigger extra group attenuation on the four untouched tracks.
     updated = guitar + transfer, other - transfer
@@ -594,24 +746,55 @@ def run(args, device, initial_progress):
         if args.mode == "lead3":
             instrumental = read_pair(cache_path, key, mixture)
     emit("progress", "准备分离", max(24, initial_progress), device)
+    # Reuse model output only within this app session. The exact predictor input
+    # includes both channels, the original context and any reflected padding.
+    previous = os.environ.get("XIANWAIWU_BLOCK_READ")
+    destination_blocks = os.environ.get("XIANWAIWU_BLOCK_WRITE")
+    blocks = None
+    if device == "metal" and args.quality in ("enhanced", "guitar") and (previous or destination_blocks):
+        reserve = mixture.nbytes * (1 + len(output_names))
+        blocks = BlockReuse(previous, destination_blocks, reserve)
+
+    def prepare(name, config):
+        return roformer_model(weights[name], weights[config], device, blocks=blocks,
+                              verified_digest=manifest[name]["sha256"], config_digest=manifest[config]["sha256"])
+
     infer_start = time.monotonic()
     if BS_SIX in weights:
         phase = "精细分离音乐六轨"
         recover = args.quality == "guitar"
         steps = 32 if recover else 52
         emit("progress", phase, 35, device)
-        estimates = roformer_estimates(weights[BS_SIX], weights[SIX_CONFIG], mixture, device, args.quality,
-                                       lambda fraction: emit("progress", phase, 35 + round(steps * fraction), device),
-                                       output_names)
+        prepared = prepare(BS_SIX, SIX_CONFIG)
+
+        def split_six(samples, report=lambda _: None):
+            return roformer_blocks(prepared, samples, args.quality, report, output_names)
+
+        estimates = split_six(mixture, lambda fraction: emit("progress", phase, 35 + round(steps * fraction), device))
         if recover:
-            phase = "核对原曲与「其他」中的吉他"
-            emit("progress", phase, 67, device)
-            recover_guitar(mixture, estimates, weights["htdemucs_6s"], device,
-                           lambda fraction: emit("progress", phase, 67 + round(20 * fraction), device))
+            used = []
+            percent = 67
+
+            def report_segment(fraction):
+                nonlocal percent
+                percent = 67 + round(20 * fraction)
+                emit("progress", "分段核对「其他」中的吉他和键盘", percent, device)
+
+            def report_download(done, total, _):
+                emit("progress", f"准备吉他与键盘核对模型 {done / 1e6:.1f}/{total / 1e6:.1f} MB", percent, device)
+
+            report_segment(0)
+            recover_guitar(mixture, estimates, weights["htdemucs_6s"], device, report_segment,
+                           guitar_experts(manifest, device, used, report_download), split_six)
+            if used:
+                model_name += "+" + "+".join(used)
+                backend += "+mega"
     elif vocal_job:
-        estimates = uvr_estimates(weights, mixture, device, args.quality, instrumental)
+        estimates = uvr_estimates(weights, mixture, device, args.quality, instrumental, prepare)
     else:
         estimates = demucs_estimates(load_model(weights[model_name]), mixture, device, args.quality)
+    if blocks is not None and blocks.hits:
+        emit("progress", f"已复用精细分离中相同的片段（{blocks.hits}）", 87, device)
     infer_seconds = time.monotonic() - infer_start
     results = {name: estimates[name] for name in output_names}
 

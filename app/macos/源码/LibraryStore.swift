@@ -103,6 +103,7 @@ struct ListeningUpdate {
     var listeningToResult: Bool
     var listening: ListeningRecord
     var sourceListening: ListeningRecord
+    var sourceEnhanced: Bool? = nil
 }
 
 struct ProjectRecord: Codable, Equatable, Identifiable {
@@ -117,6 +118,8 @@ struct ProjectRecord: Codable, Equatable, Identifiable {
     var sourceListening = ListeningRecord(absoluteTime: 0, enabled: ["original"])
     // Optional so every existing schema-1 project remains readable without migration.
     var modeStates: [String: ModeWorkspaceState]? = nil
+    // The source picker is shared between boards, independently of the version being auditioned.
+    var sourceEnhanced: Bool? = nil
     var lyrics: LyricsDocument? = nil
     var score: ScoreDocument? = nil
     var results: [ResultRecord] = []
@@ -173,6 +176,9 @@ final class LibraryStore: ObservableObject {
     private let persistenceWarningsLock = NSLock()
     private var pendingPersistenceWarnings: [String] = []
     private var indexURL: URL { rootURL.appendingPathComponent("library.json") }
+    // Access only under withLock. Keep one committed value and digests, never a second
+    // library's worth of serialized lyrics, scores and recovery files.
+    private var listeningCache: (index: SHA256.Digest, document: LibraryDocument, mirrors: [UUID: SHA256.Digest])?
 
     init(rootURL: URL? = nil) throws {
         let base = try rootURL ?? FileManager.default.url(for: .applicationSupportDirectory,
@@ -308,7 +314,7 @@ final class LibraryStore: ObservableObject {
     /// Safe on a serial background queue. Uses the latest locked index and never publishes UI state.
     func persistListening(_ update: ListeningUpdate) throws -> (project: ProjectRecord, document: LibraryDocument) {
         try withLock {
-            var current = try readDocument()
+            var current = try readDocument(forListening: true)
             guard let index = current.projects.firstIndex(where: { $0.id == update.projectID }) else {
                 throw LibraryFailure("项目已被删除，无法保存试听。")
             }
@@ -325,6 +331,7 @@ final class LibraryStore: ObservableObject {
             current.projects[index].currentResultID = update.selectedResultID
             current.projects[index].listeningToResult = update.listeningToResult
             current.projects[index].sourceListening = update.sourceListening
+            if let enhanced = update.sourceEnhanced { current.projects[index].sourceEnhanced = enhanced }
             if update.listeningToResult,
                let resultIndex = current.projects[index].results.firstIndex(where: { $0.id == update.selectedResultID }) {
                 current.projects[index].results[resultIndex].listening = update.listening
@@ -338,7 +345,7 @@ final class LibraryStore: ObservableObject {
             current.projects[index].modeStates = states
             current.projects[index].revision += 1
             current.projects[index].updatedAt = Date()
-            try persist(&current)
+            try persist(&current, listeningIndex: index)
             return (current.projects[index], current)
         }
     }
@@ -482,7 +489,8 @@ final class LibraryStore: ObservableObject {
     }
 
     @discardableResult
-    func commitResult(projectID: UUID, temporaryURL: URL, record: ResultRecord, activate: Bool = true) throws -> ResultRecord {
+    func commitResult(projectID: UUID, temporaryURL: URL, record: ResultRecord, activate: Bool = true,
+                      preserveSourceRange: Bool = false) throws -> ResultRecord {
         try withLock {
             var current = try readDocument()
             guard let index = current.projects.firstIndex(where: { $0.id == projectID }) else { throw LibraryFailure("项目已被删除，本次结果未加入资料库。") }
@@ -504,8 +512,8 @@ final class LibraryStore: ObservableObject {
             var state = states[key] ?? ModeWorkspaceState(sourceListening: ListeningRecord(absoluteTime: record.range.start, enabled: ["original"]))
             state.selectedResultID = record.id
             state.listeningToResult = true
-            // Guitar recovery follows the selected version, even if another range is queued on the source tab.
-            if record.quality != "guitar" || state.range == nil { state.range = record.range }
+            // A result-side job can finish after switching boards or projects.
+            if state.range == nil || (!preserveSourceRange && record.quality != "guitar") { state.range = record.range }
             states[key] = state
             current.projects[index].modeStates = states
             if activate {
@@ -645,17 +653,39 @@ final class LibraryStore: ObservableObject {
         }
     }
 
-    private func persist(_ updated: inout LibraryDocument) throws {
+    // Only a content match may bypass decoding. Reject links in every path component
+    // at open time, even if they point to an exact copy of a previously checked file.
+    private func mirrorMatches(_ path: String, digest: SHA256.Digest) -> Bool {
+        let fd = Darwin.open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW_ANY | O_NONBLOCK)
+        guard fd >= 0 else { return false }
+        defer { Darwin.close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return false }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        guard let data = try? file.readToEnd(), data.count == info.st_size else { return false }
+        return SHA256.hash(data: data) == digest
+    }
+
+    private func persist(_ updated: inout LibraryDocument, listeningIndex: Int? = nil) throws {
         try validateDocument(updated)
         updated.revision += 1
-        for project in updated.projects {
+        if listeningIndex == nil { listeningCache = nil }
+        var mirrors = listeningCache?.mirrors ?? [:]
+        let prefix = rootURL.path + "/Projects/"
+        for (i, project) in updated.projects.enumerated() {
+            // Only listening updates change exactly one project in an otherwise identical index.
+            if i != listeningIndex, let digest = mirrors[project.id],
+               mirrorMatches(prefix + project.id.uuidString + "/project.json", digest: digest) { continue }
             let url = projectURL(project.id).appendingPathComponent("project.json")
             try assertOwned(url)
             if let existing = try? Data(contentsOf: url) {
                 if let snapshot = try? decoder().decode(ProjectRecord.self, from: existing) {
                     // Compare actual disk content, never this instance's possibly stale published document.
                     // Codable equality also ignores Set ordering and JSON formatting differences.
-                    if snapshot == project { continue }
+                    if snapshot == project {
+                        if listeningIndex != nil { mirrors[project.id] = SHA256.hash(data: existing) }
+                        continue
+                    }
                 } else {
                     try writeData(existing, to: rootURL.appendingPathComponent("Recovery/\(UUID().uuidString)-project.json"))
                     persistenceWarningsLock.lock()
@@ -663,15 +693,26 @@ final class LibraryStore: ObservableObject {
                     persistenceWarningsLock.unlock()
                 }
             }
-            try writeJSON(project, to: url)
+            let bytes = try writeJSON(project, to: url)
+            if listeningIndex != nil { mirrors[project.id] = SHA256.hash(data: bytes) }
         }
         // Commit last. A crash while writing recovery copies cannot replace the previous valid snapshot.
-        try writeJSON(updated, to: indexURL)
+        let bytes = try writeJSON(updated, to: indexURL, compact: listeningIndex != nil)
+        if let i = listeningIndex {
+            // Only this date changed. ISO 8601 on disk has whole-second precision.
+            var saved = updated
+            saved.projects[i].updatedAt = Date(timeIntervalSince1970: floor(updated.projects[i].updatedAt.timeIntervalSince1970))
+            listeningCache = (SHA256.hash(data: bytes), saved, mirrors)
+        }
     }
 
-    private func readDocument() throws -> LibraryDocument {
+    private func readDocument(forListening: Bool = false) throws -> LibraryDocument {
         try assertOwned(indexURL)
         let bytes = try Data(contentsOf: indexURL)
+        if forListening, let cache = listeningCache {
+            if SHA256.hash(data: bytes) == cache.index { return cache.document }
+            listeningCache = nil
+        }
         do {
             let loaded = try decoder().decode(LibraryDocument.self, from: bytes)
             try validateDocument(loaded)
@@ -793,11 +834,14 @@ final class LibraryStore: ObservableObject {
         return decoder
     }
 
-    private func writeJSON<T: Encodable>(_ value: T, to url: URL) throws {
+    @discardableResult
+    private func writeJSON<T: Encodable>(_ value: T, to url: URL, compact: Bool = false) throws -> Data {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try writeData(encoder.encode(value), to: url)
+        if !compact { encoder.outputFormatting = [.prettyPrinted, .sortedKeys] }
+        let data = try encoder.encode(value)
+        try writeData(data, to: url)
+        return data
     }
 
     private func writeData(_ bytes: Data, to url: URL) throws {

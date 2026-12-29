@@ -189,6 +189,35 @@ struct XWButtonStyle: ButtonStyle {
     }
 }
 
+struct XWChoiceMenu<Value: Hashable>: View {
+    let title: String
+    @Binding var selection: Value
+    let options: [(value: Value, title: String)]
+    var compact = true
+
+    var body: some View {
+        let current = options.first { $0.value == selection }?.title ?? "请选择"
+        Menu {
+            Picker(title, selection: $selection) {
+                ForEach(options, id: \.value) { option in
+                    Text(option.title).tag(option.value)
+                }
+            }.labelsHidden().pickerStyle(.inline).font(nil)
+        } label: {
+            HStack(spacing: compact ? 4 : 12) {
+                Text(current).lineLimit(1)
+                    .frame(maxWidth: compact ? .infinity : nil, alignment: .leading)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: compact ? 9 : 10, weight: .semibold))
+                    .foregroundStyle(XWTheme.muted).accessibilityHidden(true)
+            }
+        }
+        .menuStyle(.button).menuIndicator(.hidden)
+        .buttonStyle(XWButtonStyle(compact: compact))
+        .accessibilityLabel(title).accessibilityValue(current)
+    }
+}
+
 struct XWBrandMark: View {
     var size: CGFloat = 31
     private static let image: NSImage? = {

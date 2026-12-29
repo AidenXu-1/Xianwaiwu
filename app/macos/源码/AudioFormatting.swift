@@ -15,3 +15,11 @@ func xwRange(_ range: ClosedRange<Double>, duration: Double? = nil) -> String {
     if let duration, abs(range.lowerBound) < 0.000001, abs(range.upperBound - duration) < 0.000001 { return "整首" }
     return "\(xwTime(range.lowerBound, precise: true))–\(xwTime(range.upperBound, precise: true))"
 }
+
+func xwRulerTime(_ seconds: Double, span: Double) -> String {
+    if span < 10, seconds.isFinite {
+        let hundredths = Int((max(0, seconds) * 100).rounded())
+        return String(format: "%d:%02d.%02d", hundredths / 6000, hundredths / 100 % 60, hundredths % 100)
+    }
+    return xwTime(seconds, precise: span < 60)
+}

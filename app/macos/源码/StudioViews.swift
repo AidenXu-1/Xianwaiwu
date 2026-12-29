@@ -256,6 +256,7 @@ private struct XWWorkArea: View {
                 }
                 .buttonStyle(XWButtonStyle(kind: .quiet, compact: true))
                 .disabled(workspace.rangeEditing || workspace.exporting)
+                .accessibilityIdentifier("xw.results.menu")
                 .popover(isPresented: $state.resultsPresented, arrowEdge: .bottom) {
                     XWResultsMenu(workspace: workspace) { state.resultsPresented = false; state.progressVisible = false }
                 }
@@ -458,7 +459,7 @@ private struct XWAudioPanel: View {
                     .padding(.horizontal, 13).padding(.vertical, 7).zIndex(2)
             }
             VStack(spacing: 0) {
-                XWRuler(bounds: displayBounds).padding(.leading, trackColumn + 13).padding(.trailing, 19)
+                XWRuler(bounds: displayBounds).padding(.leading, trackColumn + 13).padding(.trailing, 15)
                 if workspace.processingCurrentProject && state.progressVisible {
                     XWProcessingView(workspace: workspace)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -535,7 +536,7 @@ private struct XWAudioPanel: View {
                     Button("找回吉他", action: workspace.recoverGuitar)
                         .buttonStyle(XWButtonStyle(kind: .secondary, compact: true))
                         .disabled(!workspace.readyToRun)
-                        .help("按这版的范围复查原曲与「其他」，找到能单独补回的吉他就另存一版。")
+                        .help("自动分段核对吉他与键盘，难分的片段会单独复查。分得开才另存一版。首次使用的核对模型每份约 78 MB。")
                         .accessibilityIdentifier("xw.result.recoverGuitar")
                 }
                 if (workspace.manifest?.tracks.count ?? 0) <= 3, let target = quickTarget {
@@ -566,7 +567,7 @@ private struct XWAudioPanel: View {
     private var listenNote: String {
         if workspace.rangeEditing { return "选段试听" }
         guard result, let manifest = workspace.manifest else { return "正在听原曲" }
-        let prefix = manifest.enhanced ? "\(manifest.qualityLabel) · " : ""
+        let prefix = "\(manifest.qualityLabel) · "
         if player.audibleTracks.isEmpty { return prefix + "全部静音" }
         return prefix + (player.solo.isEmpty ? "\(player.audibleTracks.count) 条音轨已开启" : "独奏 \(player.solo.count) 轨")
     }
@@ -634,13 +635,18 @@ private struct XWAudioPanel: View {
 private struct XWRuler: View {
     let bounds: ClosedRange<Double>
     var body: some View {
-        HStack {
+        let span = bounds.upperBound - bounds.lowerBound
+        GeometryReader { geometry in
             ForEach(0..<5) { index in
-                if index > 0 { Spacer(minLength: 0) }
-                Text(xwTime(bounds.lowerBound + (bounds.upperBound - bounds.lowerBound) * Double(index) / 4))
-                    .font(.system(size: 9, design: .monospaced)).foregroundStyle(XWTheme.dim)
+                let fraction = Double(index) / 4
+                let alignment: Alignment = index == 0 ? .bottomLeading : index == 4 ? .bottomTrailing : .bottom
+                Text(xwRulerTime(bounds.lowerBound + span * fraction, span: span))
+                    .font(.system(size: 10, design: .monospaced)).foregroundStyle(XWTheme.muted)
+                    .offset(x: index == 0 || index == 4 ? 0 : geometry.size.width * (fraction - 0.5))
+                    .frame(width: geometry.size.width, height: geometry.size.height, alignment: alignment)
             }
         }
+        .padding(.horizontal, 6)
         .frame(height: 25, alignment: .bottom).padding(.bottom, 5)
         .overlay(alignment: .bottom) { Rectangle().fill(XWTheme.line.opacity(0.65)).frame(height: 1) }
         .accessibilityHidden(true)
@@ -688,17 +694,18 @@ private struct XWResultsMenu: View {
                 }
                     .buttonStyle(XWButtonStyle(kind: .quiet, compact: true)).padding(8)
                     .disabled(!workspace.readyToRun)
+                    .accessibilityLabel(repeatLabel)
+                    .accessibilityIdentifier("xw.results.repeat")
             }
         }
         .frame(width: 334).foregroundStyle(XWTheme.text).background(XWTheme.panel)
     }
 
     private var repeatLabel: String {
-        switch workspace.repeatQuality {
-        case "guitar": return "按当前范围重新分离一份 · 补回吉他"
-        case "enhanced": return "按当前范围重新分离一份 · 精细"
-        default: return "按当前范围重新分离一份"
-        }
+        let action = workspace.listeningToResult ? "重做这版" : "重新分离"
+        let quality = workspace.repeatQuality == "guitar" ? "补回吉他" : workspace.repeatQuality == "enhanced" ? "精细" : "普通"
+        let range = xwRange(workspace.repeatRange, duration: workspace.currentProject?.source.duration)
+        return "\(action) · \(quality) · \(range)"
     }
 }
 

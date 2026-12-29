@@ -240,15 +240,23 @@ def pcm24_peak(stream, expected_frames):
     # Both libsndfile and FFmpeg astats left-align PCM24 in signed 32-bit samples.
     return round(20 * math.log10(peak / (2**31 - 1)), 6) if peak else -math.inf
 
+def track_frames(track):
+    streams = probe(track).get("streams")
+    if not streams:
+        raise invalid_track()
+    info = streams[0]
+    if (info.get("sample_rate") != "44100" or info.get("channels") != 2
+            or info.get("time_base") != "1/44100" or type(info.get("duration_ts")) is not int):
+        raise invalid_track()
+    return info["duration_ts"]
+
 def check_track(track, expected_frames):
     checked()
     with track.open("rb") as stream:
         peak = pcm24_peak(stream, expected_frames)
     if peak is not None:
         return peak
-    info = probe(track)["streams"][0]
-    if (info.get("sample_rate") != "44100" or info.get("channels") != 2
-            or info.get("duration_ts") != expected_frames):
+    if track_frames(track) != expected_frames:
         raise invalid_track()
     return peak_db([track])
 
@@ -344,6 +352,29 @@ def safe_name(text):
     cleaned = re.sub(r"[\x00-\x1f/\\:]", " ", str(text)).strip(" .")[:75]
     return cleaned.encode("utf-8")[:105].decode("utf-8", errors="ignore") or "分轨结果"
 
+def export_lengths(manifest):
+    start, end = manifest.get("start"), manifest.get("end")
+    error = JobError("export_invalid_result", "分轨清单的长度或采样率无效，请重新分离")
+    if (type(start) not in (int, float) or type(end) not in (int, float)
+            or not 0 <= start < end <= 14400.000001 or end - start < .20 - .000001
+            or manifest.get("sampleRate", 44100) != 44100):
+        raise error
+    # Match LibraryStore.validateResult: allow one frame of time conversion
+    # rounding, but require all tracks to match the stored frame count exactly.
+    rounded = math.floor((end - start) * 44100 + .5)
+    frames = manifest.get("frames")
+    if "frames" in manifest and (type(frames) is not int or abs(frames - rounded) > 1):
+        raise error
+    return frames, rounded
+
+def track_version(path):
+    # Ignore access time, which changes from reading the file itself.
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
 def export(a):
     source = a.source.resolve(strict=True)
     directory = a.dest.resolve(strict=True)
@@ -359,14 +390,29 @@ def export(a):
         raise JobError("invalid_result", "结果清单中有重复音轨，请重新分离")
     tracks = [dict(track) for track in all_tracks if track["id"] in selected]
     m["tracks"] = tracks
-    paths = []
+    expected, rounded = export_lengths(m)
+    paths, peaks, versions = [], [], []
     for track in tracks:
-        path = (source / track["filename"]).resolve(strict=True)
-        if not path.is_relative_to(source) or not path.is_file():
-            raise JobError("invalid_result", "结果音轨位置无效，请重新分离")
+        checked()
+        try:
+            path = (source / track["filename"]).resolve(strict=True)
+            if not path.is_relative_to(source) or not path.is_file():
+                raise invalid_track()
+            version = track_version(path)
+            if version is None:
+                raise invalid_track()
+            if expected is None:  # Old results without a frame count.
+                expected = track_frames(path)
+                if abs(expected - rounded) > 1:
+                    raise invalid_track()
+            peaks.append(check_track(path, expected))
+        except (FileNotFoundError, JobError, RuntimeError) as exc:
+            label = track["label"]
+            raise JobError("export_invalid_result",
+                           f"「{label}」音轨缺失、长度或格式不对，请取消勾选这条音轨或重新分离") from exc
         paths.append(path)
+        versions.append(version)
     ext, codec = FORMATS[a.format]
-    peaks = [peak_db([path]) for path in paths]
     highest = max(peaks + ([peak_db(paths)] if len(paths) > 1 else []))
     # A common gain preserves the relationship among stems. Leave 1 dB of encoder headroom.
     adjustment = min(0, -1 - highest)
@@ -386,6 +432,8 @@ def export(a):
             src = paths[i]
             filters = ["-af", f"volume={adjustment:.5f}dB"] if adjustment else []
             media(["-i", str(src), "-map", "0:a:0", *filters, *codec, str(stage / name)])
+            if track_version(src) != versions[i]:
+                raise JobError("export_invalid_result", f"导出时「{t['label']}」音轨发生变化，请确认文件完整后重试")
             t["filename"] = name
             t["peakDB"] = peaks[i] + adjustment if math.isfinite(peaks[i]) else None
         checked()

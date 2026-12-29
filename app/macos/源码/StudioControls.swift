@@ -236,16 +236,14 @@ struct XWPlayerBar: View {
                 }
                 if !workspace.showingScore {
                     if workspace.supportsEnhanced && !workspace.listeningToResult && !workspace.busy {
-                        Toggle("精细分离", isOn: $workspace.enhancedSeparation)
-                            .toggleStyle(.checkbox).controlSize(.small)
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(workspace.enhancedSeparation ? XWTheme.accent : XWTheme.muted)
-                            .fixedSize()
-                            .disabled(workspace.rangeEditing || !workspace.readyToRun)
-                            .help(workspace.mode == "music6"
-                                ? "精细分离更花时间。如果吉他落在「其他」，可在结果里点「找回吉他」。也可以取消勾选分一份快速版对比。"
-                                : "精细分离会多花一些时间。关闭后使用快速分离，已有结果会保留。")
-                            .accessibilityIdentifier("xw.player.enhanced")
+                        XWChoiceMenu(title: "分离档位", selection: $workspace.enhancedSeparation,
+                                     options: [(false, "普通分离"), (true, "精细分离")], compact: false)
+                        .fixedSize()
+                        .disabled(workspace.rangeEditing || !workspace.readyToRun)
+                        .help(workspace.mode == "music6"
+                            ? "普通分离更快。精细分离用时更长，完成后还可以尝试找回吉他。"
+                            : "普通分离更快，精细分离用时更长。两种结果都可以保留。")
+                        .accessibilityIdentifier("xw.player.quality")
                     }
                     Button {
                         if workspace.canExportCurrentSelection { openExport() }
@@ -302,14 +300,17 @@ struct XWPlayerBar: View {
         }
         if workspace.busy { return workspace.status }
         if workspace.rangeEditing { return "正在选择处理范围" }
+        if workspace.error != nil { return "这次没有完成，可以重试" }
         if workspace.listeningToResult, let notice = workspace.guitarNotice { return notice }
         if workspace.lastExport != nil && workspace.canExportCurrentSelection { return "所选音轨已保存" }
         if workspace.status.contains("取消") { return workspace.status }
         if workspace.canExportCurrentSelection {
             if workspace.manifest?.recoveredGuitar == true { return "已补回吉他，原版在「已有结果」里" }
-            return workspace.manifest?.enhanced == true ? "精细分离完成，挑想保存的音轨" : "分离完成，挑想保存的音轨"
+            return workspace.manifest?.enhanced == true ? "精细分离完成，挑想保存的音轨" : "普通分离完成，挑想保存的音轨"
         }
-        if workspace.error != nil { return "这次没有完成，可以重试" }
+        if let match = workspace.matchingResult {
+            return match.manifest.enhanced ? "已有精细分离结果，可以直接打开" : "已有普通分离结果，可以直接打开"
+        }
         if workspace.requestedQuality == "enhanced" { return "精细分离需要多一些时间" }
         return "项目已创建，可以先听原曲"
     }
@@ -397,12 +398,10 @@ struct XWExportSheet: View {
                         HStack(alignment: .top, spacing: 12) {
                             VStack(alignment: .leading, spacing: 7) {
                                 Text("音频格式").font(.system(size: 10)).foregroundStyle(XWTheme.dim)
-                                Picker("音频格式", selection: $workspace.format) {
-                                    Text("WAV · 24 位").tag("wav24")
-                                    Text("WAV · 16 位").tag("wav16")
-                                    Text("FLAC · 24 位无损").tag("flac")
-                                    Text("MP3 · 320 kbps").tag("mp3")
-                                }.labelsHidden().pickerStyle(.menu).controlSize(.regular).frame(maxWidth: .infinity)
+                                XWChoiceMenu(title: "音频格式", selection: $workspace.format, options: [
+                                    ("wav24", "WAV · 24 位"), ("wav16", "WAV · 16 位"),
+                                    ("flac", "FLAC · 24 位无损"), ("mp3", "MP3 · 320 kbps")
+                                ]).accessibilityIdentifier("xw.export.format")
                             }.frame(maxWidth: .infinity, alignment: .leading)
                             VStack(alignment: .leading, spacing: 7) {
                                 Text("保存位置").font(.system(size: 10)).foregroundStyle(XWTheme.dim)
@@ -457,7 +456,7 @@ struct XWExportSheet: View {
             }.frame(maxWidth: .infinity, alignment: .leading)
             Button { state.exportPresented = false } label: { Image(systemName: "xmark").font(.system(size: 11)).frame(width: 13) }
                 .buttonStyle(XWButtonStyle(kind: .quiet, compact: true)).disabled(workspace.exporting)
-                .accessibilityLabel("关闭导出")
+                .accessibilityLabel("关闭导出").accessibilityIdentifier("xw.export.close")
         }
         .padding(.horizontal, 24).padding(.top, 23).padding(.bottom, 17)
         .overlay(alignment: .bottom) { Rectangle().fill(XWTheme.line).frame(height: 1) }
@@ -465,7 +464,8 @@ struct XWExportSheet: View {
 
     private var summary: String {
         guard let manifest = workspace.manifest else { return workspace.currentTitle }
-        return "\(workspace.currentTitle) · \(XWMode.resolve(manifest.mode).title) · \(xwRange(manifest.start...manifest.end, duration: workspace.currentProject?.source.duration))"
+        let range = xwRange(manifest.start...manifest.end, duration: workspace.currentProject?.source.duration)
+        return "\(XWMode.resolve(manifest.mode).title) · \(manifest.qualityLabel) · \(range) · \(workspace.currentTitle)"
     }
 
     private var footer: some View {

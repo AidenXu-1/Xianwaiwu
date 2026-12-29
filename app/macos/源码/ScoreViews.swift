@@ -227,32 +227,34 @@ struct XWScoreView: View {
 
     private func toolbar(_ score: ScoreDocument) -> some View {
         HStack(spacing: 12) {
-            Toggle("跟随", isOn: $follow)
-                .help("连续跟随播放；手动滚动会暂停跟随，重新勾选即可回到当前")
-                .accessibilityIdentifier("xw.score.follow")
-            Toggle("歌词", isOn: $showLyrics).disabled(workspace.currentProject?.lyrics == nil)
-            Toggle("指法", isOn: $showFingers)
+            Group {
+                Toggle("跟随", isOn: $follow)
+                    .help("连续跟随播放；手动滚动会暂停跟随，重新勾选即可回到当前")
+                    .accessibilityIdentifier("xw.score.follow")
+                Toggle("歌词", isOn: $showLyrics).disabled(workspace.currentProject?.lyrics == nil)
+                Toggle("指法", isOn: $showFingers)
+            }.toggleStyle(.checkbox).controlSize(.small)
             Spacer(minLength: 5)
             Text("变调夹").foregroundStyle(XWTheme.muted)
-            Picker("变调夹", selection: Binding(get: { score.capo }, set: { value in
+            XWChoiceMenu(title: "变调夹", selection: Binding(get: { score.capo }, set: { value in
                 var updated = score; updated.capo = value
                 do { try workspace.saveScore(updated, replacing: score) } catch { task.report(error.localizedDescription, projectID: workspace.currentProject?.id) }
-            })) {
-                ForEach(0..<12) { Text($0 == 0 ? "不用" : "\($0) 品").tag($0) }
-            }.labelsHidden().frame(width: 72).disabled(runningHere).accessibilityIdentifier("xw.score.capo")
+            }), options: (0..<12).map { ($0, $0 == 0 ? "不用" : "\($0) 品") })
+                .frame(width: 72).disabled(runningHere).accessibilityIdentifier("xw.score.capo")
             Text("速度").foregroundStyle(XWTheme.muted)
-            Picker("练习速度", selection: $player.speed) {
-                ForEach([0.5, 0.75, 0.9, 1.0], id: \.self) { Text("\(Int($0 * 100))%").tag($0) }
-            }.labelsHidden().frame(width: 72)
-            Picker("升降调", selection: $player.pitch) {
-                ForEach(-6...6, id: \.self) { Text($0 == 0 ? "原调" : "\($0 > 0 ? "+" : "")\($0) 半音").tag($0) }
-            }.frame(width: 114)
-            Stepper("字号", value: $fontSize, in: 16...24, step: 2).fixedSize()
+            XWChoiceMenu(title: "练习速度", selection: $player.speed,
+                         options: [0.5, 0.75, 0.9, 1.0].map { ($0, "\(Int($0 * 100))%") })
+                .frame(width: 72).accessibilityIdentifier("xw.score.speed")
+            Text("升降调").foregroundStyle(XWTheme.muted)
+            XWChoiceMenu(title: "升降调", selection: $player.pitch,
+                         options: (-6...6).map { ($0, $0 == 0 ? "原调" : "\($0 > 0 ? "+" : "")\($0) 半音") })
+                .frame(width: 82).accessibilityIdentifier("xw.score.pitch")
+            Stepper("字号", value: $fontSize, in: 16...24, step: 2).controlSize(.small).fixedSize()
             if player.loop {
                 Button("结束循环") { player.clearLoop() }.buttonStyle(XWButtonStyle(kind: .selected, compact: true))
             }
         }
-        .toggleStyle(.checkbox).font(.system(size: 11)).controlSize(.small)
+        .font(.system(size: 11))
         .padding(.vertical, 4)
     }
 

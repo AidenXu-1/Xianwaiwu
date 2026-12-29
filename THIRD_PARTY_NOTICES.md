@@ -20,7 +20,8 @@
 | 三轨中的主唱与和声 | Frazer/Becruily BS-Roformer Karaoke | [作者模型页](https://huggingface.co/becruily/bs-roformer-karaoke)，固定版本见模型清单 |
 | 精细双轨和三轨 | ViperX BS-RoFormer、Gabox IS | [ViperX 权重](https://github.com/TRvlvr/model_repo/releases/tag/all_public_uvr_models)、[ViperX 配置](https://github.com/ZFTurbo/Music-Source-Separation-Training/blob/7782c264f1b8bd038835883ea6f3d0b20ae52c2c/configs/viperx/model_bs_roformer_ep_317_sdr_12.9755.yaml)、[Gabox IS](https://huggingface.co/GaboxR67/MelBandRoformers/tree/7860d31d8cc1c73b46c1cbdc2b497210c97478ae/bsroformers)，文件见分离模型清单 |
 | 精细六轨 | BS-RoFormer SW Fixed | [enerjazzer 保存的 jarredou 版本](https://huggingface.co/enerjazzer/BS-ROFO-SW-Fixed/tree/a443a2985534b3bc815ef54a5d446c6a0390f974)，来源页许可标记 unknown，权重按需从上游下载 |
-| 快速六轨、找回吉他及既有分离路径 | Demucs htdemucs / htdemucs_6s | [Demucs](https://github.com/facebookresearch/demucs)，固定文件见模型清单 |
+| 找回吉他时核对电吉他和键盘 | MVSep Mega 53 的 electric-guitar、keys 单输出模型 | [上游发布](https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/tag/v1.0.21)、[本机采用的拆分版及配置](https://huggingface.co/noblebarkrr/BS-Roformer-MVSep-Mega-53-stems/tree/0677941f9cdfd891a6bc3336229244e197035327/v1)，四个文件的大小和摘要见分离模型清单 |
+| 普通六轨、找回吉他及既有分离路径 | Demucs htdemucs / htdemucs_6s | [Demucs](https://github.com/facebookresearch/demucs)，固定文件见模型清单 |
 | 和弦时间谱 | LV-Chordia 五模型集成 | [和弦模型清单](app/audio/乐谱/models.json) |
 
 下载来源、文件大小与 SHA-256 用于核对是否为固定版本，不等同于模型授权证明。2026-11-09 核对的 UVR 转载仓库与 BS-Roformer 作者固定版本元信息未给出明确许可标记，因此这里不把这些权重归为应用代码的许可，也不随源码包再分发它们。新增的精细分离模型也从上游直接获取。源码、独立安装包和运行组件源码均不附带这些模型权重。
@@ -35,7 +36,7 @@ FFmpeg/FFprobe 由用户另行安装。FFmpeg 的许可取决于实际构建选�
 
 ## 商店外 App 安装包
 
-自有代码采用 [MIT](LICENSE)，第三方组件分别适用各自许可。1.4.2 的 Apple 芯片安装包内置 CPython 3.11.15、固定版本音频依赖，以及从源码构建的 FFmpeg 9.0.2 / LAME 3.100。FFmpeg 仅启用音频功能，没有启用 GPL 或非自由构建选项，保留 FFmpeg 与 LAME 各自 LGPL 许可。上方关于自行安装工具的说明针对源码构建；安装包用户无需安装 Python、Homebrew 或填写 API。
+自有代码采用 [MIT](LICENSE)，第三方组件分别适用各自许可。1.4.8 的 Apple 芯片安装包内置 CPython 3.11.15、固定版本音频依赖，以及从源码构建的 FFmpeg 9.0.2 / LAME 3.100。FFmpeg 仅启用音频功能，没有启用 GPL 或非自由构建选项，保留 FFmpeg 与 LAME 各自 LGPL 许可。上方关于自行安装工具的说明针对源码构建；安装包用户无需安装 Python、Homebrew 或填写 API。
 
 Python 包保留原 dist-info 元信息、包内许可与版权声明；额外的 Python 发行与音频工具许可位于 App 的 Contents/Resources/Runtime/ThirdPartyLicenses/。App 菜单“开源许可与模型来源”可打开本说明。自有代码的 MIT 不替代第三方许可。
 

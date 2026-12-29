@@ -13,7 +13,7 @@ struct Manifest: Codable {
     let quality: String?
     var recoveredGuitar: Bool { mode == "music6" && quality == "guitar" }
     var enhanced: Bool { quality == "enhanced" || recoveredGuitar }
-    var qualityLabel: String { recoveredGuitar ? "补回吉他" : enhanced ? "精细" : "快速" }
+    var qualityLabel: String { recoveredGuitar ? "补回吉他" : enhanced ? "精细" : "普通" }
     let backend: String?
     let engineGainDB: Double?
     let tracks: [Row]
@@ -100,7 +100,8 @@ final class Workspace: ObservableObject {
     var offersGuitarRecovery: Bool {
         listeningToResult && mode == "music6" && manifest?.quality == "enhanced" && canExportCurrentSelection
     }
-    // On the results tab, repeating a job uses the visible version's quality.
+    // Repeating a version must use the same interval and quality shown in the menu.
+    var repeatRange: ClosedRange<Double> { listeningToResult ? timeBounds : range }
     var repeatQuality: String {
         if listeningToResult, let manifest {
             if manifest.recoveredGuitar { return "guitar" }
@@ -141,10 +142,15 @@ final class Workspace: ObservableObject {
     private var jobRoot: URL?
     // A leased, temporary slot, separate from published tracks. Only a committed pair can supply it.
     private var pairCache: (projectID: UUID, range: ClosedRange<Double>, quality: String, folder: URL, ready: Bool)?
+    // A reader can only see blocks from a committed job. Keep new writes separate until commit.
+    private typealias BlockFolder = (projectID: UUID, url: URL)
+    private var savedBlocks: BlockFolder?
+    private var pendingBlocks: BlockFolder?
     private var jobDestination: URL?
     private var jobResultID: UUID?
     private var jobMode: String?
     private var jobQuality = "standard"
+    private var jobFromResult = false
     private var exportingIDs: Set<String> = []
     private var exportingFormat = "wav24"
     private var projectErrors: [String: String] = [:]
@@ -235,7 +241,7 @@ final class Workspace: ObservableObject {
         scoreObservation = scoreTask.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
         preferencesReady = true
     }
-    deinit { meter?.invalidate(); savingTimer?.invalidate(); pendingSave?.cancel(); discardPairCache() }
+    deinit { meter?.invalidate(); savingTimer?.invalidate(); pendingSave?.cancel(); discardPairCache(); discardBlocks() }
     func chooseLyrics() {
         guard currentProject != nil, !importingLyrics, !showingHome, NSApp.mainWindow?.attachedSheet == nil else { return }
         let panel = NSOpenPanel()
@@ -341,6 +347,7 @@ final class Workspace: ObservableObject {
     func deleteProject(_ id: UUID) {
         guard !(busy && activeTaskProjectID == id) else { error = "这个项目正在处理，取消任务后可以移除。"; return }
         if pairCache?.projectID == id { discardPairCache() }
+        if savedBlocks?.projectID == id || pendingBlocks?.projectID == id { discardBlocks() }
         flushListeningWrites()
         do {
             if currentProject?.id == id {
@@ -369,6 +376,7 @@ final class Workspace: ObservableObject {
         cancelRangeIfNeeded(); saveListening()
         guard let project = library.projects.first(where: { $0.id == id }) else { return }
         if pairCache?.projectID != id { discardPairCache() }
+        if let owner = (pendingBlocks ?? savedBlocks)?.projectID, owner != id { discardBlocks() }
         suppressPlayerSave = true; preparedProjectID = nil; preparedBoard = nil; player.clear(); suppressPlayerSave = false
         currentProject = project; showingHome = false; source = nil; sourceIssue = "正在核对原音频…"; sourceChecking = true
         mode = SeparationModeIdentity.board(project.mode)
@@ -381,7 +389,7 @@ final class Workspace: ObservableObject {
            let info = try? Self.readSource(project.source.url) { source = info }
         else { sourceIssue = "原音频已移动或无法读取，请重新定位原音频" }
         restoreBoard(boardState(for: mode, project: project), resume: false)
-        enhancedSeparation = manifest?.enhanced == true
+        enhancedSeparation = project.sourceEnhanced ?? (manifest?.enhanced == true)
         status = busy ? (taskBelongsToCurrentBoard ? jobStatus : "其他板块或项目正在处理，可以先试听") : "已恢复项目，可以继续试听"
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self else { return }
@@ -437,7 +445,9 @@ final class Workspace: ObservableObject {
         restoreBoard(state, resume: resume)
         error = projectErrors[errorKey(projectID, mode)]
         status = busy ? (taskBelongsToCurrentBoard ? jobStatus : "其他板块正在处理，可以先试听") : hasResultForCurrentMode ? "已切换到当前板块" : "这个板块还没有分离结果，可以先听原曲"
-        saveListening()
+        // The outgoing board was committed above. Coalesce the incoming position
+        // with the next seek or toggle. Navigation and quit still save synchronously.
+        scheduleListeningSave()
     }
     private func boardState(for selected: String, project: ProjectRecord) -> ModeWorkspaceState {
         let key = SeparationModeIdentity.board(selected)
@@ -476,7 +486,8 @@ final class Workspace: ObservableObject {
         let state = listeningRecord()
         return ListeningUpdate(projectID: project.id, mode: mode, range: AudioRange(start: range.lowerBound, end: range.upperBound),
                                selectedResultID: selectedResultID, listeningToResult: listeningToResult, listening: state,
-                               sourceListening: listeningToResult ? project.sourceListening : state)
+                               sourceListening: listeningToResult ? project.sourceListening : state,
+                               sourceEnhanced: enhancedSeparation)
     }
     private func saveVolumePreference() {
         if ProcessInfo.processInfo.environment["XIANWAIWU_DATA"] == nil {
@@ -570,16 +581,21 @@ final class Workspace: ObservableObject {
     func switchResult(_ id: UUID) {
         guard !rangeEditing, let result = currentProject?.results.first(where: { $0.id == id }),
               SeparationModeIdentity.board(result.mode) == SeparationModeIdentity.board(mode) else { return }
+        let changingVersion = selectedResultID != id
+        if !changingVersion && listeningToResult { return }
         let position = absoluteTime, resume = player.playing; saveListening()
-        range = result.range.closedRange
-        loadResult(result, position: position, resume: resume)
-        if supportsEnhanced && selectedResultID == id { enhancedSeparation = manifest?.enhanced == true }
+        guard loadResult(result, position: position, resume: resume) else { return }
+        if changingVersion {
+            range = result.range.closedRange
+            if supportsEnhanced { enhancedSeparation = manifest?.enhanced == true }
+        }
         saveListening()
     }
-    private func loadResult(_ record: ResultRecord, position: Double, resume: Bool) {
+    @discardableResult
+    private func loadResult(_ record: ResultRecord, position: Double, resume: Bool) -> Bool {
         guitarNotice = nil
         guard let project = currentProject,
-              SeparationModeIdentity.board(record.mode) == SeparationModeIdentity.board(mode) else { return }
+              SeparationModeIdentity.board(record.mode) == SeparationModeIdentity.board(mode) else { return false }
         suppressPlayerSave = true; defer { suppressPlayerSave = false }
         do {
             let tracks = try record.tracks.map { Track(id: $0.id, label: $0.label, url: try library.trackURL(projectID: project.id, resultID: record.id, track: $0), peakDB: $0.peakDB) }
@@ -593,7 +609,11 @@ final class Workspace: ObservableObject {
             lastExportGainDB = record.exports.last?.gainDB ?? 0
             trackWaves = [:]
             for track in tracks { loadWave(projectID: project.id, resultID: record.id, trackID: track.id, url: track.url, token: waveToken) }
-        } catch { self.error = "这份结果无法读取：\(error.localizedDescription)" }
+            return true
+        } catch {
+            self.error = "这份结果无法读取：\(error.localizedDescription)"
+            return false
+        }
     }
     func togglePlayback() {
         guard !showingHome, !player.tracks.isEmpty, listeningToResult || sourceIssue == nil else { return }
@@ -663,15 +683,31 @@ final class Workspace: ObservableObject {
         pairCache = nil
         try? library.discardTemporaryResult(cached.folder, projectID: cached.projectID)
     }
-    private func pairFolder(for projectID: UUID, force: Bool) -> URL? {
+    private func discardBlocks(pendingOnly: Bool = false) {
+        if let pending = pendingBlocks {
+            try? library.discardTemporaryResult(pending.url, projectID: pending.projectID)
+            pendingBlocks = nil
+        }
+        if !pendingOnly, let saved = savedBlocks {
+            try? library.discardTemporaryResult(saved.url, projectID: saved.projectID)
+            savedBlocks = nil
+        }
+    }
+    private func commitBlocks(for id: UUID) {
+        guard let pending = pendingBlocks, pending.projectID == id else { return }
+        pendingBlocks = nil
+        discardBlocks()
+        savedBlocks = pending
+    }
+    private func pairFolder(for projectID: UUID, selection: ClosedRange<Double>, force: Bool) -> URL? {
         if mode == "pair" {
             discardPairCache()
             guard let folder = try? library.temporaryResultURL(projectID: projectID) else { return nil }
-            pairCache = (projectID, range, jobQuality, folder, false)
+            pairCache = (projectID, selection, jobQuality, folder, false)
             return folder
         }
         guard mode == "lead3", !force, let cached = pairCache, cached.ready,
-              cached.projectID == projectID, cached.range == range, cached.quality == jobQuality else { return nil }
+              cached.projectID == projectID, cached.range == selection, cached.quality == jobQuality else { return nil }
         return cached.folder
     }
     func start(force: Bool = false) {
@@ -679,17 +715,18 @@ final class Workspace: ObservableObject {
         if !force, let match = matchingResult { switchResult(match.id); return }
         // Historical two-track results stay readable; running them again uses the upgraded mode.
         if ["leadback", "lead", "backing"].contains(mode) { mode = "lead3" }
-        separate(quality: force ? repeatQuality : requestedQuality, selection: range, force: force)
+        separate(quality: force ? repeatQuality : requestedQuality, selection: force ? repeatRange : range, force: force)
     }
     func recoverGuitar() {
         guard readyToRun, offersGuitarRecovery else { return }
         // The source tab may already have a different selection for the next job.
-        separate(quality: "guitar", selection: timeBounds, force: true)
+        separate(quality: "guitar", selection: timeBounds, force: false)
     }
     private func separate(quality: String, selection: ClosedRange<Double>, force: Bool) {
         guard let source, let project = currentProject else { return }
         guitarNotice = nil
         jobQuality = quality
+        jobFromResult = listeningToResult && (force || quality == "guitar")
         saveListening(); error = nil; processing = true; cancelling = false; progress = nil; elapsed = 0
         status = "准备分离"; jobStatus = status; projectErrors[errorKey(project.id, mode)] = nil
         let id = UUID(); jobID = id; jobProjectID = project.id; jobResultID = nil; jobMode = mode
@@ -698,8 +735,15 @@ final class Workspace: ObservableObject {
             // The worker publishes its directory atomically and requires an absent destination.
             try FileManager.default.removeItem(at: root)
             jobRoot = root; let output = root; jobDestination = output
-            let cache = pairFolder(for: project.id, force: force)
-            launch(["separate", source.url.path, output.path, "--start", String(selection.lowerBound), "--end", String(selection.upperBound), "--mode", mode, "--device", ProcessInfo.processInfo.environment["XIANWAIWU_DEVICE"] ?? "auto", "--quality", jobQuality, "--source-sha256", project.source.sha256], token: id, pairFolder: cache)
+            let cache = pairFolder(for: project.id, selection: selection, force: force)
+            let reuse = !force && (quality == "enhanced" || quality == "guitar")
+            let previous = reuse && savedBlocks?.projectID == project.id ? savedBlocks?.url : nil
+            // A completed pair -> triple already has both results and can release the intermediates.
+            if quality == "enhanced", !(mode == "lead3" && cache != nil),
+               let url = try? library.temporaryResultURL(projectID: project.id) {
+                pendingBlocks = (project.id, url)
+            }
+            launch(["separate", source.url.path, output.path, "--start", String(selection.lowerBound), "--end", String(selection.upperBound), "--mode", mode, "--device", ProcessInfo.processInfo.environment["XIANWAIWU_DEVICE"] ?? "auto", "--quality", jobQuality, "--source-sha256", project.source.sha256], token: id, pairFolder: cache, previousBlocks: previous)
         } catch { processing = false; self.error = error.localizedDescription }
     }
     func chooseExportDirectory() {
@@ -723,6 +767,7 @@ final class Workspace: ObservableObject {
         saveListening(); error = nil; lastExport = nil; exporting = true; cancelling = false; elapsed = 0; progress = nil
         status = "准备导出"; let id = UUID(); jobID = id; jobProjectID = project.id; jobResultID = rid
         jobMode = result.mode
+        projectErrors[errorKey(project.id, result.mode)] = nil
         jobDestination = nil; jobRoot = nil; exportingIDs = selected; exportingFormat = format
         launch(["export", library.resultURL(projectID: project.id, resultID: rid).path, directory.path, "--format", format, "--tracks"] + result.tracks.map(\.id).filter(selected.contains), token: id)
     }
@@ -732,7 +777,7 @@ final class Workspace: ObservableObject {
         guard let process, process.isRunning, !cancelling else { return }
         cancelling = true; status = "正在取消并清理临时文件"; process.terminate()
     }
-    func quit() { saveListening(); player.stop(); cancel(); discardPairCache() }
+    func quit() { saveListening(); player.stop(); cancel(); discardPairCache(); discardBlocks() }
     var hasRunningProcess: Bool { (process?.isRunning ?? false) || scoreTask.running }
     func relocateSource() {
         guard !busy, sourceRelocationToken == nil, currentProject != nil else { return }
@@ -795,10 +840,12 @@ final class Workspace: ObservableObject {
             }
         } catch { sourceIssue = "原音频暂时无法读取：\(error.localizedDescription)" }
     }
-    private func launch(_ args: [String], token: UUID, pairFolder: URL? = nil) {
+    private func launch(_ args: [String], token: UUID, pairFolder: URL? = nil, previousBlocks: URL? = nil) {
         let proc = Process(); proc.executableURL = Project.python; proc.arguments = [Project.source.path] + args
         var environment = Project.environment
         environment["XIANWAIWU_PAIR_CACHE"] = pairFolder?.path
+        environment["XIANWAIWU_BLOCK_READ"] = previousBlocks?.path
+        environment["XIANWAIWU_BLOCK_WRITE"] = pendingBlocks?.url.path
         proc.environment = environment
         let pipe = Pipe(); proc.standardOutput = pipe; proc.standardError = pipe
         do { try proc.run() } catch { processing = false; exporting = false; self.error = "无法启动音频引擎：\(error.localizedDescription)"; cleanupTask(); return }
@@ -851,17 +898,22 @@ final class Workspace: ObservableObject {
                     }
                     let record = ResultRecord(mode: m.mode, range: AudioRange(start: m.start, end: m.end), tracks: m.tracks.map { ResultTrackRecord(id: $0.id, label: $0.label, filename: $0.filename, peakDB: $0.peakDB) }, elapsed: m.elapsed, device: m.device, quality: m.quality, backend: m.backend, engineGainDB: m.engineGainDB)
                     if currentProject?.id == pid { saveListening() }
-                    let result = try library.commitResult(projectID: pid, temporaryURL: destination, record: record, activate: belongs)
+                    let result = try library.commitResult(projectID: pid, temporaryURL: destination, record: record,
+                                                          activate: belongs, preserveSourceRange: jobFromResult)
+                    commitBlocks(for: pid)
                     if m.mode == "pair" { pairCache?.ready = true }
                     if m.mode == "lead3", pairCache?.projectID == pid,
-                       pairCache?.range == record.range.closedRange, pairCache?.quality == jobQuality { discardPairCache() }
+                       pairCache?.range == record.range.closedRange, pairCache?.quality == jobQuality {
+                        discardPairCache()
+                        if jobQuality == "enhanced" { discardBlocks() }
+                    }
                     if currentProject?.id == pid {
                         let resume = player.playing, position = absoluteTime
                         currentProject = library.projects.first { $0.id == pid }
                         versions = currentProject?.results.sorted { $0.createdAt > $1.createdAt }.map { version($0, projectID: pid) } ?? []
                         if belongs {
                             loadResult(result, position: position, resume: resume)
-                            if supportsEnhanced { enhancedSeparation = m.enhanced }
+                            if !jobFromResult && supportsEnhanced { enhancedSeparation = m.enhanced }
                         }
                         saveListening()
                     }
@@ -886,6 +938,9 @@ final class Workspace: ObservableObject {
             let detail = msg["message"] as? String ?? "音频处理未能完成"
             let advice: String
             switch code {
+            case "export_invalid_result":
+                taskError(detail)
+                return
             case "no_guitar":
                 if belongs { status = detail; guitarNotice = detail }
                 return
@@ -906,6 +961,7 @@ final class Workspace: ObservableObject {
         if taskBelongsToCurrentBoard { error = message; status = "本次没有完成" }
     }
     private func cleanupTask() {
+        discardBlocks(pendingOnly: true)
         if pairCache?.ready == false { discardPairCache() }
         if let jobRoot, let id = jobProjectID { try? library.discardTemporaryResult(jobRoot, projectID: id) }
         jobRoot = nil; jobDestination = nil

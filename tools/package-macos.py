@@ -65,7 +65,8 @@ def main():
             raise ValueError("Nonportable package path: " + str(f.relative_to(runtime)))
     for folder in ("app/audio/引擎", "app/macos/源码", "bin"):
         (runtime / folder).mkdir(parents=True, exist_ok=True)
-    for name in ("run-engine.command", "run_engine.py", "uvr_mdx.py", "模型清单.json", "已验证模式.json"):
+    for name in ("run-engine.command", "run_engine.py", "uvr_mdx.py", "roformer_accel.py",
+                 "roformer-layout.json.gz", "模型清单.json", "已验证模式.json"):
         shutil.copy2(root / "app/audio/引擎" / name, runtime / "app/audio/引擎" / name)
     shutil.copy2(root / "app/audio/model_store.py", runtime / "app/audio/model_store.py")
     shutil.copy2(root / "app/macos/源码/audio_job.py", runtime / "app/macos/源码/audio_job.py")
