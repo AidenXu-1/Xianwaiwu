@@ -6,8 +6,10 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import tarfile
+import tempfile
 import urllib.request
 
 SOURCES = [
@@ -22,10 +24,13 @@ def main():
     args = parser.parse_args()
     workspace = args.workspace.resolve()
     sources = workspace / "dependency-sources"
-    build = workspace / "audio-build"
     prefix = workspace / "audio-tools"
     sources.mkdir(parents=True, exist_ok=True)
-    build.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".xww-audio-", dir=workspace) as build:
+        build_tools(sources, Path(build), prefix)
+
+
+def build_tools(sources, build, prefix):
     for record in SOURCES:
         archive = sources / record["name"]
         if not archive.exists():
@@ -77,4 +82,9 @@ def main():
 
 
 if __name__ == "__main__":
+    def stop(signum, frame):
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGHUP, stop)
     main()

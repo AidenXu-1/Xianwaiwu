@@ -9,7 +9,9 @@ from pathlib import Path
 import plistlib
 import re
 import shutil
+import signal
 import subprocess
+import tempfile
 
 MAGIC = {bytes.fromhex(x) for x in ("cffaedfe", "feedfacf", "cafebabe", "bebafeca", "cefaedfe")}
 
@@ -31,11 +33,13 @@ def main():
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     workspace = args.workspace.resolve()
+    workspace.mkdir(parents=True, exist_ok=True)
     output = args.output.resolve(); output.mkdir(parents=True, exist_ok=True)
-    stage = workspace / "package"
-    if stage.exists():
-        raise SystemExit("Package staging directory already exists; move it aside before rebuilding.")
-    stage.mkdir(parents=True)
+    with tempfile.TemporaryDirectory(prefix=".xww-package-", dir=workspace) as stage:
+        assemble(args, root, workspace, output, Path(stage))
+
+
+def assemble(args, root, workspace, output, stage):
     app = stage / "弦外屋.app"
     run(["/usr/bin/ditto", args.app.resolve(), app])
     runtime = app / "Contents/Resources/Runtime"
@@ -141,4 +145,10 @@ def main():
     (output / "package.json").write_text(json.dumps(record,ensure_ascii=False,indent=2) + "\n")
     print(json.dumps(record, ensure_ascii=False), flush=True)
 
-if __name__ == "__main__": main()
+if __name__ == "__main__":
+    def stop(signum, frame):
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGHUP, stop)
+    main()

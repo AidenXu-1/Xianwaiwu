@@ -36,7 +36,7 @@ FFmpeg/FFprobe 由用户另行安装。FFmpeg 的许可取决于实际构建选�
 
 ## 商店外 App 安装包
 
-自有代码采用 [MIT](LICENSE)，第三方组件分别适用各自许可。1.4.8 的 Apple 芯片安装包内置 CPython 3.11.15、固定版本音频依赖，以及从源码构建的 FFmpeg 9.0.2 / LAME 3.100。FFmpeg 仅启用音频功能，没有启用 GPL 或非自由构建选项，保留 FFmpeg 与 LAME 各自 LGPL 许可。上方关于自行安装工具的说明针对源码构建；安装包用户无需安装 Python、Homebrew 或填写 API。
+自有代码采用 [MIT](LICENSE)，第三方组件分别适用各自许可。1.4.9 的 Apple 芯片安装包内置 CPython 3.11.15、固定版本音频依赖，以及从源码构建的 FFmpeg 9.0.2 / LAME 3.100。FFmpeg 仅启用音频功能，没有启用 GPL 或非自由构建选项，保留 FFmpeg 与 LAME 各自 LGPL 许可。上方关于自行安装工具的说明针对源码构建；安装包用户无需安装 Python、Homebrew 或填写 API。
 
 Python 包保留原 dist-info 元信息、包内许可与版权声明；额外的 Python 发行与音频工具许可位于 App 的 Contents/Resources/Runtime/ThirdPartyLicenses/。App 菜单“开源许可与模型来源”可打开本说明。自有代码的 MIT 不替代第三方许可。
 

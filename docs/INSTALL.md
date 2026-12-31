@@ -1,10 +1,10 @@
 # 安装与源码构建
 
-当前版本 1.4.8，Apple 芯片 Mac，安装包最低 macOS 26.2。内置加速组件的实际最低系统为 26.2，客户端源码的 14.0 编译目标不代表整套依赖兼容 14.0。Intel Mac 与其他电脑的实际运行尚未逐一验收。
+当前版本 1.4.9，Apple 芯片 Mac，安装包最低 macOS 26.2。内置加速组件的实际最低系统为 26.2，客户端源码的 14.0 编译目标不代表整套依赖兼容 14.0。Intel Mac 与其他电脑的实际运行尚未逐一验收。
 
 ## 安装 Mac 版
 
-1. 从[版本页](https://github.com/AidenXu-1/Xianwaiwu/releases/latest)下载 Xianwaiwu-1.4.8-arm64.dmg。
+1. 从[版本页](https://github.com/AidenXu-1/Xianwaiwu/releases/latest)下载 Xianwaiwu-1.4.9-arm64.dmg。
 2. 打开 DMG，将“弦外屋”拖到 Applications（应用程序）。
 3. 从应用程序打开弦外屋。安装版自带运行工具，无需安装 Python、Homebrew、Word 或配置 API。
 
